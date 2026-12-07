@@ -2,20 +2,29 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Leaf,
+  Lock,
   Plane,
   Power,
   Radio,
   Satellite,
+  Server,
   Ship,
   SlidersHorizontal,
+  Smartphone,
+  UserX,
   Zap,
 } from 'lucide-react';
 import { AppMode, HardwareStatus } from '../types';
+import { UserRole } from './RoleStarterModal';
 
 interface TopBarProps {
   status: HardwareStatus | null;
   viewMode: 'adsb' | 'ais' | 'radio' | 'gps';
   busyMode: AppMode | null;
+  userRole: UserRole | null;
+  activeHostSessions?: number;
+  onSwitchRole: () => void;
+  onKickOtherHosts?: () => Promise<void>;
   gainDraft: number;
   onGainDraftChange: (v: number) => void;
   onGainCommit: (v: number) => void;
@@ -30,6 +39,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   status,
   viewMode,
   busyMode,
+  userRole,
+  activeHostSessions = 1,
+  onSwitchRole,
+  onKickOtherHosts,
   gainDraft,
   onGainDraftChange,
   onGainCommit,
@@ -39,6 +52,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleEcoMode,
   onRetry,
 }) => {
+  const isClient = userRole === 'client';
   const [biasPopoverOpen, setBiasPopoverOpen] = useState(false);
   const [biasSaving, setBiasSaving] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -144,6 +158,26 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           </div>
 
+          {userRole && (
+            <button
+              type="button"
+              onClick={onSwitchRole}
+              title="Switch between Hoster and Client"
+              className={`h-7 px-2 rounded-[7px] flex items-center gap-1.5 text-[11px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+                isClient
+                  ? 'bg-[#4cc38a]/12 text-[#4cc38a] border-[#4cc38a]/35 hover:bg-[#4cc38a]/20'
+                  : 'bg-[#38a3b8]/12 text-[#38a3b8] border-[#38a3b8]/35 hover:bg-[#38a3b8]/20'
+              }`}
+            >
+              {isClient ? (
+                <Smartphone className="w-3.5 h-3.5 stroke-[1.6]" />
+              ) : (
+                <Server className="w-3.5 h-3.5 stroke-[1.6]" />
+              )}
+              <span>{isClient ? 'Client' : 'Hoster'}</span>
+            </button>
+          )}
+
           <div className="h-5 w-px bg-[#ededed]/[0.08] shrink-0 hidden md:block" />
 
           <nav
@@ -199,122 +233,149 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           </div>
 
-          {/* Gain slider (desktop/tablet) */}
+          {/* Gain control (interactive for Hoster, read-only for Client) */}
           <div className="hidden sm:flex items-center gap-2 px-2.5 h-8 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08]">
             <SlidersHorizontal className="w-4 h-4 text-[#85858b] stroke-[1.5] shrink-0" />
             <label htmlFor="topbar-gain" className="hidden lg:inline text-[12px] text-[#a1a1a6]">
               Gain
             </label>
-            <input
-              id="topbar-gain"
-              type="range"
-              min={0}
-              max={49.6}
-              step={0.5}
-              value={gainDraft}
-              onChange={(e) => onGainDraftChange(parseFloat(e.target.value))}
-              onMouseUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
-              onTouchEnd={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
-              onKeyUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
-              className="hk-slider w-16 lg:w-20"
-              aria-label="RF tuner gain in dB"
-            />
+            {!isClient && (
+              <input
+                id="topbar-gain"
+                type="range"
+                min={0}
+                max={49.6}
+                step={0.5}
+                value={gainDraft}
+                onChange={(e) => onGainDraftChange(parseFloat(e.target.value))}
+                onMouseUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
+                onTouchEnd={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
+                onKeyUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
+                className="hk-slider w-16 lg:w-20"
+                aria-label="RF tuner gain in dB"
+              />
+            )}
             <span className="text-[12px] font-mono-num text-[#ededed] w-13 text-right">
               {gainDraft.toFixed(1)} dB
             </span>
           </div>
 
-          {/* Eco / Pi Zero 2 W battery mode toggle */}
-          <button
-            type="button"
-            onClick={() => void onToggleEcoMode(!ecoMode)}
-            className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
-              ecoMode
-                ? 'bg-[#4cc38a]/15 text-[#4cc38a] border-[#4cc38a]/35'
-                : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
-            }`}
-            title="Eco mode: 256 kS/s waterfall & 24 kHz audio for Pi Zero 2 W / battery"
-          >
-            <Leaf className="w-4 h-4 stroke-[1.5]" />
-            <span className="hidden sm:inline">{ecoMode ? 'Eco on' : 'Eco'}</span>
-          </button>
-
-          {/* Bias-T guarded toggle */}
-          <div className="relative" ref={popoverRef}>
-            <button
-              type="button"
-              onClick={() => setBiasPopoverOpen((o) => !o)}
-              className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
-                biasT
-                  ? 'bg-[#d99b26]/15 text-[#d99b26] border-[#d99b26]/40'
-                  : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
-              }`}
-              title="Bias-T DC power (off by default)"
+          {isClient ? (
+            <div
+              className="h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium bg-[#19191b] text-[#a1a1a6] border border-[#ededed]/[0.08] whitespace-nowrap"
+              title="Hardware controls locked in Client view"
             >
-              <Zap className="w-4 h-4 stroke-[1.5]" />
-              <span className="hidden lg:inline">{biasT ? 'Bias-T on' : 'Bias-T off'}</span>
-            </button>
-
-            {biasPopoverOpen && (
-              <div
-                role="dialog"
-                aria-label="Bias-T power control"
-                className="absolute right-0 mt-2 w-80 p-4 rounded-[12px] bg-[#19191b] border border-[#ededed]/[0.14] shadow-xl z-50"
+              <Lock className="w-3.5 h-3.5 text-[#4cc38a] stroke-[1.6]" />
+              <span className="hidden md:inline">Client view</span>
+            </div>
+          ) : (
+            <>
+              {/* Eco / Pi Zero 2 W battery mode toggle */}
+              <button
+                type="button"
+                onClick={() => void onToggleEcoMode(!ecoMode)}
+                className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+                  ecoMode
+                    ? 'bg-[#4cc38a]/15 text-[#4cc38a] border-[#4cc38a]/35'
+                    : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
+                }`}
+                title="Eco mode: 256 kS/s waterfall & 24 kHz audio for Pi Zero 2 W / battery"
               >
-                <div className="flex items-start gap-3">
-                  <AlertTriangle className="w-4 h-4 text-[#d99b26] stroke-[1.5] shrink-0 mt-0.5" />
-                  <div className="space-y-2">
-                    <p className="text-[13px] font-medium text-[#ededed]">
-                      Bias-T DC power (+4.5 V)
-                    </p>
-                    <p className="text-[12px] leading-[18px] text-[#a1a1a6]">
-                      Keep Bias-T off for the stock telescopic dipole. Only enable Bias-T when a
-                      powered LNA or active GPS patch antenna is connected.
-                    </p>
-                    <div className="pt-1 flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setBiasPopoverOpen(false)}
-                        className="h-8 px-3 rounded-[8px] text-[12px] text-[#a1a1a6] hover:text-[#ededed] bg-[#232325] border border-[#ededed]/[0.08] cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      {biasT ? (
-                        <button
-                          type="button"
-                          disabled={biasSaving}
-                          onClick={() => void handleConfirmBias(false)}
-                          className="h-8 px-3 rounded-[8px] text-[12px] font-medium text-[#0f0f10] bg-[#ededed] hover:bg-white cursor-pointer"
-                        >
-                          Turn Bias-T off
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={biasSaving}
-                          onClick={() => void handleConfirmBias(true)}
-                          className="h-8 px-3 rounded-[8px] text-[12px] font-medium text-[#0f0f10] bg-[#d99b26] hover:bg-[#e5a934] cursor-pointer"
-                        >
-                          Enable for powered LNA
-                        </button>
-                      )}
+                <Leaf className="w-4 h-4 stroke-[1.5]" />
+                <span className="hidden sm:inline">{ecoMode ? 'Eco on' : 'Eco'}</span>
+              </button>
+
+              {/* Bias-T guarded toggle */}
+              <div className="relative" ref={popoverRef}>
+                <button
+                  type="button"
+                  onClick={() => setBiasPopoverOpen((o) => !o)}
+                  className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
+                    biasT
+                      ? 'bg-[#d99b26]/15 text-[#d99b26] border-[#d99b26]/40'
+                      : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
+                  }`}
+                  title="Bias-T DC power (off by default)"
+                >
+                  <Zap className="w-4 h-4 stroke-[1.5]" />
+                  <span className="hidden lg:inline">{biasT ? 'Bias-T on' : 'Bias-T off'}</span>
+                </button>
+
+                {biasPopoverOpen && (
+                  <div
+                    role="dialog"
+                    aria-label="Bias-T power control"
+                    className="absolute right-0 mt-2 w-80 p-4 rounded-[12px] bg-[#19191b] border border-[#ededed]/[0.14] shadow-xl z-50"
+                  >
+                    <div className="flex items-start gap-3">
+                      <AlertTriangle className="w-4 h-4 text-[#d99b26] stroke-[1.5] shrink-0 mt-0.5" />
+                      <div className="space-y-2">
+                        <p className="text-[13px] font-medium text-[#ededed]">
+                          Bias-T DC power (+4.5 V)
+                        </p>
+                        <p className="text-[12px] leading-[18px] text-[#a1a1a6]">
+                          Keep Bias-T off for the stock telescopic dipole. Only enable Bias-T when a
+                          powered LNA or active GPS patch antenna is connected.
+                        </p>
+                        <div className="pt-1 flex items-center justify-end gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setBiasPopoverOpen(false)}
+                            className="h-8 px-3 rounded-[8px] text-[12px] text-[#a1a1a6] hover:text-[#ededed] bg-[#232325] border border-[#ededed]/[0.08] cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          {biasT ? (
+                            <button
+                              type="button"
+                              disabled={biasSaving}
+                              onClick={() => void handleConfirmBias(false)}
+                              className="h-8 px-3 rounded-[8px] text-[12px] font-medium text-[#0f0f10] bg-[#ededed] hover:bg-white cursor-pointer"
+                            >
+                              Turn Bias-T off
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={biasSaving}
+                              onClick={() => void handleConfirmBias(true)}
+                              className="h-8 px-3 rounded-[8px] text-[12px] font-medium text-[#0f0f10] bg-[#d99b26] hover:bg-[#e5a934] cursor-pointer"
+                            >
+                              Enable for powered LNA
+                            </button>
+                          )}
+                        </div>
+                      </div>
                     </div>
                   </div>
-                </div>
+                )}
               </div>
-            )}
-          </div>
 
-          {/* Release for SDR++ */}
-          <button
-            type="button"
-            onClick={onReleaseDongle}
-            className="h-8 px-2.5 lg:px-3 rounded-[8px] flex items-center gap-2 text-[12px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#ededed] border border-[#ededed]/[0.1] transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8]"
-            title="Stop active decoder and release USB interface for SDR++"
-          >
-            <Power className="w-4 h-4 text-[#85858b] stroke-[1.5]" />
-            <span className="hidden md:inline">Release for SDR++</span>
-          </button>
+              {/* Release for SDR++ */}
+              <button
+                type="button"
+                onClick={onReleaseDongle}
+                className="h-8 px-2.5 lg:px-3 rounded-[8px] flex items-center gap-2 text-[12px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#ededed] border border-[#ededed]/[0.1] transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8]"
+                title="Stop active decoder and release USB interface for SDR++"
+              >
+                <Power className="w-4 h-4 text-[#85858b] stroke-[1.5]" />
+                <span className="hidden md:inline">Release for SDR++</span>
+              </button>
+
+              {/* Kick other Hoster sessions */}
+              {onKickOtherHosts && (
+                <button
+                  type="button"
+                  onClick={() => void onKickOtherHosts()}
+                  className="h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium bg-[#19191b] hover:bg-[#e5484d]/15 text-[#ededed] hover:text-[#fca5a5] border border-[#ededed]/[0.1] hover:border-[#e5484d]/40 transition-colors duration-150 cursor-pointer whitespace-nowrap"
+                  title={`Kick any other Hoster sessions (${activeHostSessions} active)`}
+                >
+                  <UserX className="w-4 h-4 text-[#d99b26] stroke-[1.5]" />
+                  <span className="hidden xl:inline">Kick others</span>
+                </button>
+              )}
+            </>
+          )}
         </div>
       </div>
 
@@ -353,7 +414,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 'Dongle released for SDR++ — open SDR++ now, or select a mode above to reclaim it'}
             </span>
           </div>
-          {conflict && (
+          {conflict && !isClient && (
             <button
               type="button"
               onClick={onRetry}

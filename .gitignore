@@ -9,3 +9,4 @@ unslop/
 .pytest_cache/
 tmp/
 *.log
+.hk_sdr_host_password
