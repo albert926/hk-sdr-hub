@@ -5,16 +5,15 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import time
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set
 
 from backend.config import (
     AIS_CATCHER_BIN,
     DEFAULT_SAMPLE_RATE,
-    VENDOR_LIB,
     VICTORIA_HARBOUR_LAT,
     VICTORIA_HARBOUR_LON,
+    get_subprocess_env,
 )
 
 AisListener = Callable[[Dict[str, Any]], Coroutine[Any, Any, None]]
@@ -70,6 +69,8 @@ class AisService:
         self._flush_task: Optional[asyncio.Task[None]] = None
         self._listeners: Set[AisListener] = set()
 
+        self._ref_lat = VICTORIA_HARBOUR_LAT
+        self._ref_lon = VICTORIA_HARBOUR_LON
         self._vessels: Dict[str, Dict[str, Any]] = {}
         self._trails: Dict[str, List[List[float]]] = {}
         self._msg_count: int = 0
@@ -122,6 +123,10 @@ class AisService:
         for d in dead:
             self._listeners.discard(d)
 
+    def set_reference_location(self, lat: float, lon: float) -> None:
+        self._ref_lat = lat
+        self._ref_lon = lon
+
     async def start(self, gain_db: float, bias_t: bool = False) -> None:
         await self.stop()
         if not AIS_CATCHER_BIN.exists():
@@ -147,14 +152,11 @@ class AisService:
             "5",
         ]
 
-        env = dict(os.environ)
-        env["DYLD_LIBRARY_PATH"] = str(VENDOR_LIB)
-
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
+            env=get_subprocess_env(),
         )
         self._running = True
         self._stdout_task = asyncio.create_task(self._read_stdout())
@@ -255,7 +257,7 @@ class AisService:
                 existing["lat"] = round(float(lat), 5)
                 existing["lon"] = round(float(lon), 5)
                 existing["dist_nm"] = round(
-                    haversine_nm(VICTORIA_HARBOUR_LAT, VICTORIA_HARBOUR_LON, float(lat), float(lon)),
+                    haversine_nm(self._ref_lat, self._ref_lon, float(lat), float(lon)),
                     1,
                 )
                 trail = self._trails.get(mmsi, [])

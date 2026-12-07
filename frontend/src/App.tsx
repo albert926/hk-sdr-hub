@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Plane, Radio, Satellite, Ship } from 'lucide-react';
 import { api, wsUrl } from './api';
 import { PcmStreamPlayer } from './audioPlayer';
 import { AdsbView } from './components/AdsbView';
 import { AisView } from './components/AisView';
 import { AntennaCoach } from './components/AntennaCoach';
+import { GpsView } from './components/GpsView';
 import { RadioView } from './components/RadioView';
 import { TopBar } from './components/TopBar';
 import {
@@ -12,8 +14,11 @@ import {
   AntennaCoachProfile,
   AppMode,
   AudioMeta,
+  FmNetwork,
+  GpsSnapshot,
   HardwareStatus,
   PresetChannel,
+  WaterfallFrame,
 } from './types';
 
 const EMPTY_ADSB: AdsbSnapshot = {
@@ -36,6 +41,19 @@ const EMPTY_AIS: AisSnapshot = {
   vessels: [],
 };
 
+const EMPTY_GPS: GpsSnapshot = {
+  running: false,
+  scanning: false,
+  timestamp: 0,
+  center_hz: 1575420000,
+  detected_count: 0,
+  bias_t_enabled: false,
+  fix_status: 'Standby',
+  note: 'Attach an active 1575.42 MHz GPS patch antenna (with Bias-T enabled) facing open sky, or use Device GPS on the map.',
+  l1_spectrum: [],
+  satellites: [],
+};
+
 const EMPTY_AUDIO_META: AudioMeta = {
   type: 'audio_meta',
   rms_db: -90,
@@ -44,15 +62,22 @@ const EMPTY_AUDIO_META: AudioMeta = {
 };
 
 export const App: React.FC = () => {
-  const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio'>('adsb');
+  const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps'>('adsb');
   const [status, setStatus] = useState<HardwareStatus | null>(null);
   const [channels, setChannels] = useState<PresetChannel[]>([]);
+  const [fmNetworks, setFmNetworks] = useState<FmNetwork[]>([]);
   const [antennaProfiles, setAntennaProfiles] = useState<Record<string, AntennaCoachProfile>>({});
   const [busyMode, setBusyMode] = useState<AppMode | null>(null);
   const [gainDraft, setGainDraft] = useState<number>(36.0);
 
   const [adsbSnap, setAdsbSnap] = useState<AdsbSnapshot>(EMPTY_ADSB);
   const [aisSnap, setAisSnap] = useState<AisSnapshot>(EMPTY_AIS);
+  const [gpsSnap, setGpsSnap] = useState<GpsSnapshot>(EMPTY_GPS);
+  const [waterfallFrame, setWaterfallFrame] = useState<WaterfallFrame | null>(null);
+
+  const [scanningFm, setScanningFm] = useState(false);
+  const [gpsBusy, setGpsBusy] = useState(false);
+  const [gpsNotice, setGpsNotice] = useState<string | null>(null);
 
   const [audioMeta, setAudioMeta] = useState<AudioMeta>(EMPTY_AUDIO_META);
   const [audioConnected, setAudioConnected] = useState(false);
@@ -62,7 +87,6 @@ export const App: React.FC = () => {
 
   const playerRef = useRef<PcmStreamPlayer | null>(null);
 
-  // Initialize PCM audio player once
   useEffect(() => {
     const player = new PcmStreamPlayer(
       (meta) => setAudioMeta(meta),
@@ -77,23 +101,28 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Load initial status + presets
   useEffect(() => {
-    api.getStatus().then((s) => {
-      setStatus(s);
-      setGainDraft(s.gain_db);
-      if (s.mode === 'ais' || s.mode === 'radio' || s.mode === 'adsb') {
-        setViewMode(s.mode);
-      }
-    }).catch(() => {});
+    api
+      .getStatus()
+      .then((s) => {
+        setStatus(s);
+        setGainDraft(s.gain_db);
+        if (s.mode === 'ais' || s.mode === 'radio' || s.mode === 'adsb' || s.mode === 'gps') {
+          setViewMode(s.mode);
+        }
+      })
+      .catch(() => {});
 
-    api.getPresets().then((p) => {
-      setChannels(p.channels || []);
-      setAntennaProfiles(p.antenna_profiles || {});
-    }).catch(() => {});
+    api
+      .getPresets()
+      .then((p) => {
+        setChannels(p.channels || []);
+        setFmNetworks(p.fm_networks || []);
+        setAntennaProfiles(p.antenna_profiles || {});
+      })
+      .catch(() => {});
   }, []);
 
-  // Reconnecting WebSockets for status, ADS-B, and AIS
   useEffect(() => {
     let alive = true;
     const sockets: WebSocket[] = [];
@@ -126,6 +155,8 @@ export const App: React.FC = () => {
     });
     connectWs('/ws/adsb', (data) => setAdsbSnap(data as AdsbSnapshot));
     connectWs('/ws/ais', (data) => setAisSnap(data as AisSnapshot));
+    connectWs('/ws/waterfall', (data) => setWaterfallFrame(data as WaterfallFrame));
+    connectWs('/ws/gps', (data) => setGpsSnap(data as GpsSnapshot));
 
     return () => {
       alive = false;
@@ -133,7 +164,6 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Keep audio WebSocket connected only when Radio mode is active
   useEffect(() => {
     const player = playerRef.current;
     if (!player) return;
@@ -142,11 +172,12 @@ export const App: React.FC = () => {
     } else {
       player.disconnect();
       setAudioMeta(EMPTY_AUDIO_META);
+      setWaterfallFrame(null);
     }
   }, [status?.mode]);
 
   const handleSelectMode = useCallback(
-    async (mode: 'adsb' | 'ais' | 'radio') => {
+    async (mode: 'adsb' | 'ais' | 'radio' | 'gps') => {
       setViewMode(mode);
       setBusyMode(mode);
       try {
@@ -158,39 +189,50 @@ export const App: React.FC = () => {
           const next = await api.startAis();
           setStatus(next);
           setGainDraft(next.gain_db);
+        } else if (mode === 'gps') {
+          const res = await api.startGps();
+          setStatus(res.status);
+          setGpsSnap(res.gps);
+          setGainDraft(res.status.gain_db);
         } else {
           await playerRef.current?.ensureAudioReady();
-          const freq = status?.active_freq_hz ?? 119100000;
-          const rMode = status?.radio_mode && status.radio_mode !== 'RAW' ? status.radio_mode : 'AM';
-          const bw = status?.bandwidth_hz || 10000;
+          const freq = status?.active_freq_hz ?? 94800000;
+          const rMode =
+            status?.radio_mode && status.radio_mode !== 'RAW' ? status.radio_mode : 'WFM';
+          const bw = status?.bandwidth_hz || 200000;
           const next = await api.tuneRadio({
             frequency_hz: freq,
             mode: rMode,
             bandwidth_hz: bw,
             preset_id: status?.active_preset_id ?? null,
-            preset_name: status?.active_preset_name ?? 'Hong Kong Approach (Primary)',
+            preset_name: status?.active_preset_name ?? 'RTHK Radio 2 (Mt Gough)',
           });
           setStatus(next);
           setGainDraft(next.gain_db);
         }
       } catch {
-        // Error banner updates via /ws/status; refresh explicitly too
         api.getStatus().then(setStatus).catch(() => {});
       } finally {
         setBusyMode(null);
       }
     },
-    [status?.active_freq_hz, status?.radio_mode, status?.bandwidth_hz, status?.active_preset_id, status?.active_preset_name]
+    [
+      status?.active_freq_hz,
+      status?.radio_mode,
+      status?.bandwidth_hz,
+      status?.active_preset_id,
+      status?.active_preset_name,
+    ]
   );
 
-  // Keyboard shortcuts 1, 2, 3 (when not typing in an input)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
-      if (e.key === '1') handleSelectMode('adsb');
-      else if (e.key === '2') handleSelectMode('ais');
-      else if (e.key === '3') handleSelectMode('radio');
+      if (e.key === '1') void handleSelectMode('adsb');
+      else if (e.key === '2') void handleSelectMode('ais');
+      else if (e.key === '3') void handleSelectMode('radio');
+      else if (e.key === '4') void handleSelectMode('gps');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -222,6 +264,11 @@ export const App: React.FC = () => {
     setStatus(next);
   };
 
+  const handleToggleEcoMode = async (enable: boolean) => {
+    const next = await api.updateSettings({ eco_mode: enable });
+    setStatus(next);
+  };
+
   const handleReleaseDongle = async () => {
     const next = await api.releaseDongle();
     setStatus(next);
@@ -246,16 +293,68 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleRetry = () => {
-    handleSelectMode(viewMode);
+  const handleScanFmBand = async () => {
+    setScanningFm(true);
+    try {
+      const res = await api.scanFmBand();
+      setFmNetworks(res.fm_networks || []);
+    } finally {
+      setScanningFm(false);
+    }
   };
 
-  // Compute live antenna coach for the active view (even when standby)
+  const handleLocateDevice = () => {
+    if (!navigator.geolocation) {
+      setGpsNotice('Browser geolocation unavailable; using Hong Kong center.');
+      window.setTimeout(() => setGpsNotice(null), 4000);
+      return;
+    }
+    navigator.geolocation.getCurrentPosition(
+      async (pos) => {
+        try {
+          const res = await api.setLocation(pos.coords.latitude, pos.coords.longitude, 'device_gps');
+          setStatus(res.status);
+          setFmNetworks(res.fm_networks);
+          setGpsNotice(
+            `Map synced to device GPS (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})`
+          );
+          window.setTimeout(() => setGpsNotice(null), 4000);
+        } catch {
+          // ignore
+        }
+      },
+      (err) => {
+        setGpsNotice(`Device GPS denied or unavailable (${err.message})`);
+        window.setTimeout(() => setGpsNotice(null), 4500);
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  };
+
+  const handleLocateV4lGps = async () => {
+    setGpsBusy(true);
+    setGpsNotice('Pausing map briefly to scan 1575.42 MHz GPS L1...');
+    try {
+      const res = await api.locateViaGps();
+      setGpsSnap(res.gps);
+      setStatus(res.status);
+      setGpsNotice(`${res.gps.fix_status} — resumed ${res.resumed_mode.toUpperCase()}`);
+      window.setTimeout(() => setGpsNotice(null), 6000);
+    } catch (err) {
+      setGpsNotice(err instanceof Error ? err.message : 'V4L GPS L1 scan failed');
+      window.setTimeout(() => setGpsNotice(null), 5000);
+    } finally {
+      setGpsBusy(false);
+    }
+  };
+
   let effectiveCoach: AntennaCoachProfile | null = status?.antenna_coach ?? null;
   if (viewMode === 'adsb' && antennaProfiles.adsb) {
     effectiveCoach = status?.mode === 'adsb' ? status.antenna_coach : antennaProfiles.adsb;
   } else if (viewMode === 'ais' && antennaProfiles.marine) {
     effectiveCoach = status?.mode === 'ais' ? status.antenna_coach : antennaProfiles.marine;
+  } else if (viewMode === 'gps' && antennaProfiles.gps) {
+    effectiveCoach = status?.mode === 'gps' ? status.antenna_coach : antennaProfiles.gps;
   } else if (viewMode === 'radio' && status?.antenna_coach) {
     effectiveCoach = status.antenna_coach;
   }
@@ -266,15 +365,27 @@ export const App: React.FC = () => {
       currentGain={gainDraft}
       onApplyRecommendedGain={(g) => {
         setGainDraft(g);
-        handleGainCommit(g);
+        void handleGainCommit(g);
       }}
     />
   );
+
+  const mobileTabs: {
+    id: 'adsb' | 'ais' | 'radio' | 'gps';
+    label: string;
+    Icon: React.FC<{ className?: string }>;
+  }[] = [
+    { id: 'adsb', label: 'ADS-B', Icon: Plane },
+    { id: 'ais', label: 'AIS', Icon: Ship },
+    { id: 'radio', label: 'Radio', Icon: Radio },
+    { id: 'gps', label: 'GPS', Icon: Satellite },
+  ];
 
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#0f0f10] text-[#ededed]">
       <TopBar
         status={status}
+        viewMode={viewMode}
         busyMode={busyMode}
         gainDraft={gainDraft}
         onGainDraftChange={setGainDraft}
@@ -282,17 +393,21 @@ export const App: React.FC = () => {
         onSelectMode={handleSelectMode}
         onReleaseDongle={handleReleaseDongle}
         onToggleBiasT={handleToggleBiasT}
-        onRetry={handleRetry}
+        onToggleEcoMode={handleToggleEcoMode}
+        onRetry={() => void handleSelectMode(viewMode)}
       />
 
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        {/* Primary mode surface */}
         <div className="flex-1 min-w-0 flex min-h-0">
           {viewMode === 'adsb' && (
             <AdsbView
               status={status}
               snapshot={adsbSnap}
-              onStartAdsb={() => handleSelectMode('adsb')}
+              onStartAdsb={() => void handleSelectMode('adsb')}
+              onLocateDevice={handleLocateDevice}
+              onLocateV4lGps={() => void handleLocateV4lGps()}
+              gpsBusy={gpsBusy}
+              gpsNotice={gpsNotice}
               coachNode={coachNode}
             />
           )}
@@ -300,7 +415,11 @@ export const App: React.FC = () => {
             <AisView
               status={status}
               snapshot={aisSnap}
-              onStartAis={() => handleSelectMode('ais')}
+              onStartAis={() => void handleSelectMode('ais')}
+              onLocateDevice={handleLocateDevice}
+              onLocateV4lGps={() => void handleLocateV4lGps()}
+              gpsBusy={gpsBusy}
+              gpsNotice={gpsNotice}
               coachNode={coachNode}
             />
           )}
@@ -308,6 +427,10 @@ export const App: React.FC = () => {
             <RadioView
               status={status}
               channels={channels}
+              fmNetworks={fmNetworks}
+              scanningFm={scanningFm}
+              onScanFmBand={() => void handleScanFmBand()}
+              waterfallFrame={waterfallFrame}
               audioMeta={audioMeta}
               audioConnected={audioConnected}
               needsAudioGesture={needsAudioGesture}
@@ -323,17 +446,50 @@ export const App: React.FC = () => {
                 playerRef.current?.setMuted(next);
               }}
               onUnlockAudio={() => {
-                playerRef.current?.ensureAudioReady();
+                void playerRef.current?.ensureAudioReady();
               }}
               onTune={handleTuneRadio}
               onSquelchCommit={handleSquelchCommit}
-              onJumpToMode={(m) => handleSelectMode(m)}
+              onJumpToMode={(m) => void handleSelectMode(m)}
               onReleaseDongle={handleReleaseDongle}
+              coachNode={coachNode}
+            />
+          )}
+          {viewMode === 'gps' && (
+            <GpsView
+              status={status}
+              gps={gpsSnap}
+              scanning={gpsBusy || gpsSnap.scanning}
+              onStartGpsScan={() => void handleSelectMode('gps')}
+              onUseBrowserLocation={handleLocateDevice}
               coachNode={coachNode}
             />
           )}
         </div>
       </main>
+
+      {/* Mobile bottom mode switcher */}
+      <nav
+        aria-label="Mobile receiver navigation"
+        className="md:hidden shrink-0 h-14 bg-[#141415] border-t border-[#ededed]/[0.08] grid grid-cols-4"
+      >
+        {mobileTabs.map(({ id, label, Icon }) => {
+          const selected = viewMode === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => void handleSelectMode(id)}
+              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium cursor-pointer ${
+                selected ? 'text-[#38a3b8]' : 'text-[#85858b]'
+              }`}
+            >
+              <Icon className="w-4 h-4 stroke-[1.5]" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
     </div>
   );
 };

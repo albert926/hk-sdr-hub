@@ -45,10 +45,18 @@
   font-variant-numeric: tabular-nums;
 }
 
-/* Dark Leaflet instrument surface */
+/* OpenStreetMap free tiles with optional dark-instrument CSS mode */
 .leaflet-container {
   background: #0c0d0f !important;
   font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif !important;
+}
+
+.hk-osm-dark .leaflet-tile-pane {
+  filter: invert(100%) hue-rotate(180deg) brightness(92%) contrast(88%) saturate(85%);
+}
+
+.hk-osm-dark .leaflet-tile-pane .hk-seamark-layer {
+  filter: invert(100%) hue-rotate(180deg) brightness(115%) contrast(105%);
 }
 
 .leaflet-control-attribution {

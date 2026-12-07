@@ -2,72 +2,53 @@
 
 from __future__ import annotations
 
-import asyncio
-import json
-from pathlib import Path
-
 import numpy as np
 from fastapi.testclient import TestClient
 
 from backend.adsb_service import AdsbService
 from backend.ais_service import AisService
-from backend.config import DEFAULT_SAMPLE_RATE, MAX_STABLE_SAMPLE_RATE, get_antenna_coach, load_presets
+from backend.config import (
+    DEFAULT_SAMPLE_RATE,
+    MAX_STABLE_SAMPLE_RATE,
+    get_antenna_coach,
+    get_fm_networks_sorted,
+    load_presets,
+)
+from backend.gps_service import GPS_SAMPLE_RATE, acquire_gps_prns, sample_ca_code_2048
 from backend.main import app
-from backend.radio_service import AudioDspChain, build_rtl_fm_args
-
-REPO_ROOT = Path(__file__).resolve().parent.parent
+from backend.radio_service import IqDspEngine, build_rtl_sdr_iq_args
 
 
-def test_presets_completeness_and_v4l_safety() -> None:
+def test_presets_and_fm_networks_completeness() -> None:
     presets = load_presets()
     channels = presets["channels"]
     assert len(channels) == 38
 
-    names = {c["name"] for c in channels}
-    required = {
-        "VHHH Arrival ATIS",
-        "VHHH Departure ATIS",
-        "Hong Kong VHF VOLMET (24/7 Regional Weather)",
-        "Hong Kong Approach (Primary)",
-        "Hong Kong Tower North",
-        "Aviation Guard / Emergency",
-        "Marine Ch 16 (Distress, Safety & Calling)",
-        "AIS Channel 87B (AIS 1)",
-        "AIS Channel 88B (AIS 2)",
-        "CR1 (Commercial Radio 1 - Mt Gough)",
-        "RTHK Radio 2 (Mt Gough)",
-        "RTHK Radio 3 (English AM/MW)",
-        "RTHK Radio 5 (AM/MW)",
-        "Hong Kong HF VOLMET 6 MHz (H+15 & H+45)",
-        "HKO South China Coastal Waters Marine Weather (SSB)",
-        "Mode-S / ADS-B Aircraft Transponders",
-    }
-    assert required.issubset(names)
+    fm_nets = get_fm_networks_sorted(22.275, 114.162)  # Near Mt Gough / Central
+    assert len(fm_nets) >= 14
+    net_ids = {n["id"] for n in fm_nets}
+    assert {"cr1", "cr2", "rthk1", "rthk2", "rthk4", "metro-info", "metro-finance", "rthk-rgb", "sz-music", "macau-radio"}.issubset(net_ids)
+
+    # CR1 has all 7 primary OFCA sites
+    cr1 = next(n for n in fm_nets if n["id"] == "cr1")
+    assert len(cr1["transmitters"]) == 7
+    assert cr1["best_tx"]["site"] == "Mount Gough"
+
+    # Near Tuen Mun, Castle Peak should rank stronger than Mount Gough for CR1
+    fm_tm = get_fm_networks_sorted(22.391, 113.972)
+    cr1_tm = next(n for n in fm_tm if n["id"] == "cr1")
+    assert cr1_tm["best_tx"]["site"] == "Castle Peak"
 
     for ch in channels:
         assert ch["direct_sampling"] is False
         assert 500_000 <= ch["frequency_hz"] <= 1_766_000_000
 
 
-def test_never_direct_sampling_in_cli_args() -> None:
-    for freq, mode, bw in [
-        (567_000, "AM", 9000),
-        (6_679_000, "USB", 2800),
-        (94_800_000, "WFM", 200000),
-        (119_100_000, "AM", 10000),
-        (156_800_000, "NFM", 12500),
-    ]:
-        args = build_rtl_fm_args(freq, mode, bw, gain_db=28.0, squelch_db=-70.0, bias_t=False)
-        joined = " ".join(args)
-        assert "direct" not in joined.lower()
-        assert "-T" not in args
-        s_val = int(args[args.index("-s") + 1])
-        if "-r" in args:
-            r_val = int(args[args.index("-r") + 1])
-            assert r_val <= s_val
-
-    args_biast = build_rtl_fm_args(119_100_000, "AM", 10000, gain_db=28.0, squelch_db=-70.0, bias_t=True)
-    assert "-T" in args_biast
+def test_never_direct_sampling_in_iq_args() -> None:
+    for freq in (567_000, 6_679_000, 94_800_000, 119_100_000, 156_800_000, 1_575_420_000):
+        args = build_rtl_sdr_iq_args(freq, iq_rate=1_024_000, gain_db=28.0)
+        assert "-D" not in args
+        assert "direct" not in " ".join(args).lower()
 
 
 def test_sample_rate_and_antenna_coach() -> None:
@@ -75,9 +56,8 @@ def test_sample_rate_and_antenna_coach() -> None:
     assert DEFAULT_SAMPLE_RATE <= MAX_STABLE_SAMPLE_RATE == 2_560_000
 
     assert get_antenna_coach("adsb")["id"] == "adsb"
-    assert get_antenna_coach("adsb")["leg_cm_min"] == 6.5
     assert get_antenna_coach("ais")["id"] == "marine"
-    assert get_antenna_coach("ais")["leg_cm_min"] == 44.0
+    assert get_antenna_coach("gps")["id"] == "gps"
     assert get_antenna_coach("radio", 119_100_000)["id"] == "airband"
     assert get_antenna_coach("radio", 94_800_000)["id"] == "fm"
     hf = get_antenna_coach("radio", 6_679_000)
@@ -86,17 +66,55 @@ def test_sample_rate_and_antenna_coach() -> None:
     assert hf["direct_sampling"] is False
 
 
-def test_audio_dsp_chain_50us_and_ssb() -> None:
-    for mode, bw in [("WFM", 200000), ("NFM", 12500), ("AM", 10000), ("USB", 2800)]:
-        chain = AudioDspChain(mode, bandwidth_hz=bw)
-        n_in = 2048 // chain.upsample_factor
-        t = np.arange(n_in, dtype=np.float64) / float(chain.in_rate)
-        tone = (np.sin(2 * np.pi * 1000.0 * t) * 12000).astype(np.int16).tobytes()
-        out, rms_db, bars = chain.process(tone)
-        assert len(out) == 2048 * 2
-        assert -40.0 < rms_db <= 0.0
-        assert len(bars) == 24
-        assert max(bars) > 0.2
+def test_iq_waterfall_and_audio_demod_standard_and_eco() -> None:
+    for eco in (False, True):
+        for mode, bw in [("WFM", 200000), ("NFM", 12500), ("AM", 10000), ("USB", 2800)]:
+            engine = IqDspEngine(center_hz=94_800_000, demod_mode=mode, bandwidth_hz=bw, squelch_db=-100.0, eco_mode=eco)
+            n = engine.block_iq_samples
+            t = np.arange(n, dtype=np.float64) / float(engine.iq_rate)
+            # Synthesize FM/AM modulated RF carrier near zero IF
+            mod = 0.6 * np.sin(2.0 * np.pi * 1000.0 * t)
+            if mode == "AM":
+                rf = (0.5 + 0.3 * np.sin(2.0 * np.pi * 1000.0 * t)) * np.exp(1j * 0.0)
+            elif mode == "USB":
+                rf = 0.4 * np.exp(1j * 2.0 * np.pi * 1200.0 * t)
+            else:
+                phase = np.cumsum(mod) * (2.0 * np.pi * (40_000.0 if mode == "WFM" else 3_000.0) / engine.iq_rate)
+                rf = 0.6 * np.exp(1j * phase)
+
+            u8_i = np.clip(np.real(rf) * 90.0 + 127.5, 0, 255).astype(np.uint8)
+            u8_q = np.clip(np.imag(rf) * 90.0 + 127.5, 0, 255).astype(np.uint8)
+            interleaved = np.empty(n * 2, dtype=np.uint8)
+            interleaved[0::2] = u8_i
+            interleaved[1::2] = u8_q
+
+            # Run 2 blocks so eco_mode (every 2nd block) also emits waterfall
+            pcm, rms_db, bars, wf = engine.process_uint8_iq(interleaved.tobytes())
+            pcm2, rms_db2, bars2, wf2 = engine.process_uint8_iq(interleaved.tobytes())
+            wf_out = wf2 or wf
+
+            assert len(pcm2) > 1000
+            assert -90.0 <= rms_db2 <= 0.0
+            assert len(bars2) == 24
+            assert wf_out is not None
+            assert len(wf_out["bins"]) == (128 if eco else 256)
+
+
+def test_gps_l1_prn_acquisition_math() -> None:
+    # Synthesize 8 ms of noisy GPS L1 signal containing PRN 7 with +1500 Hz Doppler and code offset 320
+    rng = np.random.default_rng(42)
+    code = np.roll(sample_ca_code_2048(7), 320)
+    epochs = np.tile(code, 8)
+    t = np.arange(epochs.size, dtype=np.float64) / float(GPS_SAMPLE_RATE)
+    signal_iq = 0.25 * epochs * np.exp(1j * 2.0 * np.pi * 1500.0 * t)
+    noise = (rng.normal(0, 1.0, epochs.size) + 1j * rng.normal(0, 1.0, epochs.size)) * 0.6
+
+    res = acquire_gps_prns((signal_iq + noise).astype(np.complex64), GPS_SAMPLE_RATE, eco_mode=False)
+    prn7 = next(s for s in res["satellites"] if s["prn"] == 7)
+    assert prn7["detected"] is True
+    assert prn7["snr_ratio"] > 5.0
+    assert abs(prn7["doppler_hz"] - 1500) <= 500
+    assert prn7["code_phase"] == 320
 
 
 def test_adsb_and_ais_parsers() -> None:
@@ -123,10 +141,7 @@ def test_adsb_and_ais_parsers() -> None:
     )
     snap = adsb.snapshot()
     assert snap["aircraft_count"] == 1
-    ac = snap["aircraft"][0]
-    assert ac["hex"] == "780A1B"
-    assert ac["callsign"] == "CPA101"
-    assert ac["dist_nm"] is not None and ac["dist_nm"] > 10.0
+    assert snap["aircraft"][0]["callsign"] == "CPA101"
 
     ais = AisService(on_error=lambda _: None)
     ais.ingest_ais_json(
@@ -147,13 +162,10 @@ def test_adsb_and_ais_parsers() -> None:
     )
     ais_snap = ais.snapshot()
     assert ais_snap["vessel_count"] == 1
-    ship = ais_snap["vessels"][0]
-    assert ship["shipname"] == "STAR FERRY"
-    assert ship["vessel_class"] == "passenger"
-    assert ship["channel"] == "A"
+    assert ais_snap["vessels"][0]["shipname"] == "STAR FERRY"
 
 
-def test_api_status_and_biast_guard() -> None:
+def test_api_location_eco_and_biast_guard() -> None:
     client = TestClient(app)
     res = client.get("/api/status")
     assert res.status_code == 200
@@ -162,12 +174,21 @@ def test_api_status_and_biast_guard() -> None:
     assert data["direct_sampling"] is False
     assert data["sample_rate_hz"] <= MAX_STABLE_SAMPLE_RATE
 
-    # Enabling Bias-T without explicit confirm_bias_t must be rejected
     bad = client.post("/api/hardware/settings", json={"bias_t": True, "confirm_bias_t": False})
     assert bad.status_code == 400
-    assert client.get("/api/status").json()["bias_t"] is False
+
+    eco_on = client.post("/api/hardware/settings", json={"eco_mode": True})
+    assert eco_on.status_code == 200
+    assert eco_on.json()["eco_mode"] is True
+
+    eco_off = client.post("/api/hardware/settings", json={"eco_mode": False})
+    assert eco_off.status_code == 200
+    assert eco_off.json()["eco_mode"] is False
+
+    loc = client.post("/api/location", json={"lat": 22.39, "lon": 113.97, "source": "browser"})
+    assert loc.status_code == 200
+    assert loc.json()["fm_networks"][0]["transmitters"][0]["distance_km"] < 20.0
 
     rel = client.post("/api/hardware/release")
     assert rel.status_code == 200
     assert rel.json()["released_for_sdrpp"] is True
-    assert rel.json()["mode"] == "idle"

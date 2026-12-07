@@ -5,14 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import math
-import os
 import shutil
 import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, List, Optional, Set
 
-from backend.config import HK_CENTER_LAT, HK_CENTER_LON, READSB_BIN, VENDOR_LIB
+from backend.config import HK_CENTER_LAT, HK_CENTER_LON, READSB_BIN, get_subprocess_env
 
 AdsbListener = Callable[[Dict[str, Any]], Coroutine[Any, Any, None]]
 
@@ -45,6 +44,8 @@ class AdsbService:
         self._stderr_task: Optional[asyncio.Task[None]] = None
         self._listeners: Set[AdsbListener] = set()
 
+        self._ref_lat = HK_CENTER_LAT
+        self._ref_lon = HK_CENTER_LON
         self._trails: Dict[str, List[List[float]]] = {}
         self._last_seen: Dict[str, float] = {}
         self._latest_snapshot: Dict[str, Any] = {
@@ -78,6 +79,10 @@ class AdsbService:
         for d in dead:
             self._listeners.discard(d)
 
+    def set_reference_location(self, lat: float, lon: float) -> None:
+        self._ref_lat = lat
+        self._ref_lon = lon
+
     async def start(self, gain_db: float, bias_t: bool = False) -> None:
         await self.stop()
         if not READSB_BIN.exists():
@@ -107,14 +112,11 @@ class AdsbService:
         if bias_t:
             cmd.append("--enable-biastee")
 
-        env = dict(os.environ)
-        env["DYLD_LIBRARY_PATH"] = str(VENDOR_LIB)
-
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
-            env=env,
+            env=get_subprocess_env(),
         )
         self._latest_snapshot["running"] = True
         self._stderr_task = asyncio.create_task(self._watch_stderr())
@@ -195,8 +197,8 @@ class AdsbService:
 
             if isinstance(lat, (int, float)) and isinstance(lon, (int, float)):
                 with_pos += 1
-                dist_nm = round(haversine_nm(HK_CENTER_LAT, HK_CENTER_LON, float(lat), float(lon)), 1)
-                bearing = round(initial_bearing(HK_CENTER_LAT, HK_CENTER_LON, float(lat), float(lon)), 0)
+                dist_nm = round(haversine_nm(self._ref_lat, self._ref_lon, float(lat), float(lon)), 1)
+                bearing = round(initial_bearing(self._ref_lat, self._ref_lon, float(lat), float(lon)), 0)
                 if not trail or (abs(trail[-1][0] - lat) > 0.0005 or abs(trail[-1][1] - lon) > 0.0005):
                     trail.append([round(float(lat), 5), round(float(lon), 5)])
                     if len(trail) > 80:

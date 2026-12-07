@@ -2,8 +2,8 @@ import { wsUrl } from './api';
 import { AudioMeta } from './types';
 
 /**
- * Low-latency Web Audio player consuming 48 kHz mono int16 PCM binary frames
- * over /ws/audio with a bounded ring buffer.
+ * Low-latency Web Audio player consuming 48 kHz (standard) or 24 kHz (Eco mode)
+ * mono int16 PCM binary frames over /ws/audio with adaptive linear resampling.
  */
 export class PcmStreamPlayer {
   private ctx: AudioContext | null = null;
@@ -16,6 +16,7 @@ export class PcmStreamPlayer {
   private available = 0;
   private muted = false;
   private volume = 0.85;
+  private inputSampleRate = 48000;
   private onMeta?: (meta: AudioMeta) => void;
   private onStateChange?: (connected: boolean, needsGesture: boolean) => void;
 
@@ -77,7 +78,10 @@ export class PcmStreamPlayer {
   }
 
   public connect(): void {
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
     this.clearBuffer();
@@ -95,6 +99,9 @@ export class PcmStreamPlayer {
         try {
           const parsed = JSON.parse(ev.data) as AudioMeta;
           if (parsed.type === 'audio_meta') {
+            if (parsed.sample_rate) {
+              this.inputSampleRate = parsed.sample_rate;
+            }
             this.onMeta?.(parsed);
           }
         } catch {
@@ -105,16 +112,34 @@ export class PcmStreamPlayer {
 
       if (ev.data instanceof ArrayBuffer) {
         const i16 = new Int16Array(ev.data);
-        if (this.available + i16.length > 48000 * 0.25) {
+        const targetRate = this.ctx?.sampleRate || 48000;
+        const ratio = targetRate / Math.max(8000, this.inputSampleRate);
+        const outCount = Math.max(1, Math.round(i16.length * ratio));
+
+        if (this.available + outCount > targetRate * 0.25) {
           const drop = Math.max(0, this.available - 4096);
           this.readIdx = (this.readIdx + drop) % this.ring.length;
           this.available -= drop;
         }
-        for (let i = 0; i < i16.length; i++) {
-          this.ring[this.writeIdx] = i16[i] / 32768.0;
-          this.writeIdx = (this.writeIdx + 1) % this.ring.length;
+
+        if (Math.abs(ratio - 1.0) < 0.01) {
+          for (let i = 0; i < i16.length; i++) {
+            this.ring[this.writeIdx] = i16[i] / 32768.0;
+            this.writeIdx = (this.writeIdx + 1) % this.ring.length;
+          }
+          this.available = Math.min(this.ring.length, this.available + i16.length);
+        } else {
+          for (let i = 0; i < outCount; i++) {
+            const srcPos = i / ratio;
+            const idx0 = Math.min(i16.length - 1, Math.floor(srcPos));
+            const idx1 = Math.min(i16.length - 1, idx0 + 1);
+            const frac = srcPos - idx0;
+            const s = ((1 - frac) * i16[idx0] + frac * i16[idx1]) / 32768.0;
+            this.ring[this.writeIdx] = s;
+            this.writeIdx = (this.writeIdx + 1) % this.ring.length;
+          }
+          this.available = Math.min(this.ring.length, this.available + outCount);
         }
-        this.available = Math.min(this.ring.length, this.available + i16.length);
       }
     };
 

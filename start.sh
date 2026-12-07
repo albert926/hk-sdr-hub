@@ -4,23 +4,38 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$REPO_ROOT"
 
-if [ ! -f "$REPO_ROOT/vendor/local/lib/librtlsdr.dylib" ]; then
+if [ ! -f "$REPO_ROOT/vendor/local/lib/librtlsdr.dylib" ] && [ ! -f "$REPO_ROOT/vendor/local/lib/librtlsdr.so" ]; then
   echo "Native V4L librtlsdr not found in vendor/local/lib. Running scripts/build_native_sdr.sh..."
   "$REPO_ROOT/scripts/build_native_sdr.sh"
 fi
 
 if [ ! -x "$REPO_ROOT/.venv/bin/uvicorn" ]; then
   echo "Python virtualenv missing at .venv. Creating and installing dependencies..."
-  /opt/homebrew/bin/python3 -m venv "$REPO_ROOT/.venv"
+  PYTHON_BIN="$(command -v python3)"
+  "$PYTHON_BIN" -m venv "$REPO_ROOT/.venv"
   "$REPO_ROOT/.venv/bin/pip" install -r "$REPO_ROOT/backend/requirements.txt"
 fi
 
 if [ ! -f "$REPO_ROOT/frontend/dist/index.html" ]; then
   echo "Building frontend production bundle..."
-  (cd "$REPO_ROOT/frontend" && /usr/local/bin/npm run build)
+  (cd "$REPO_ROOT/frontend" && npm run build)
 fi
 
-export DYLD_LIBRARY_PATH="$REPO_ROOT/vendor/local/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+if [ "$(uname -s)" = "Darwin" ]; then
+  export DYLD_LIBRARY_PATH="$REPO_ROOT/vendor/local/lib${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+  LAN_IP="$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null || true)"
+else
+  export LD_LIBRARY_PATH="$REPO_ROOT/vendor/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  LAN_IP="$(hostname -I 2>/dev/null | awk '{print $1}' || true)"
+fi
 
-echo "Starting HK SDR Hub on http://localhost:8080"
-exec "$REPO_ROOT/.venv/bin/uvicorn" backend.main:app --host 127.0.0.1 --port 8080
+HOST="${HOST:-0.0.0.0}"
+PORT="${PORT:-8080}"
+
+echo "Starting HK SDR Hub:"
+echo "  Local: http://localhost:${PORT}"
+if [ -n "$LAN_IP" ]; then
+  echo "  Phone / LAN: http://${LAN_IP}:${PORT}"
+fi
+
+exec "$REPO_ROOT/.venv/bin/uvicorn" backend.main:app --host "$HOST" --port "$PORT"

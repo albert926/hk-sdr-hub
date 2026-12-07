@@ -89,8 +89,236 @@
       "gain_default_db": 30,
       "leg_ratio": 1.0,
       "note": "Direct Sampling is ALWAYS disabled. V4L engages its internal 28.8 MHz upconverter automatically."
+    },
+    "gps": {
+      "id": "gps",
+      "label": "GPS L1 C/A (1575.42 MHz)",
+      "freq_range_mhz": "1575.42 MHz",
+      "leg_cm_min": 4.5,
+      "leg_cm_max": 4.8,
+      "leg_cm_target": 4.7,
+      "leg_in": "~1.8 in",
+      "orientation": "Sky-facing (active patch)",
+      "gain_min_db": 30,
+      "gain_max_db": 45,
+      "gain_default_db": 38,
+      "leg_ratio": 0.05,
+      "note": "Requires an active 1575.42 MHz GPS patch antenna with Bias-T enabled (+4.5 V) outdoors; passive telescopic dipoles cannot reliably lock weak -130 dBm GPS signals."
     }
   },
+  "fm_networks": [
+    {
+      "id": "cr1",
+      "name": "CR1 (Commercial Radio 1 / 雷霆 881)",
+      "region": "Hong Kong",
+      "language": "Cantonese",
+      "category": "News & Talk",
+      "transmitters": [
+        { "id": "cr1-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 88100000, "frequency_mhz": 88.1, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "cr1-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 88300000, "frequency_mhz": 88.3, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "cr1-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 88600000, "frequency_mhz": 88.6, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "cr1-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 88900000, "frequency_mhz": 88.9, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "cr1-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 89100000, "frequency_mhz": 89.1, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 },
+        { "id": "cr1-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 89200000, "frequency_mhz": 89.2, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "cr1-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 89500000, "frequency_mhz": 89.5, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "cr2",
+      "name": "CR2 (Commercial Radio 2 / 叱咤 903)",
+      "region": "Hong Kong",
+      "language": "Cantonese",
+      "category": "Music & Youth",
+      "transmitters": [
+        { "id": "cr2-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 90300000, "frequency_mhz": 90.3, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "cr2-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 90700000, "frequency_mhz": 90.7, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "cr2-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 90900000, "frequency_mhz": 90.9, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "cr2-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 91100000, "frequency_mhz": 91.1, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "cr2-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 91200000, "frequency_mhz": 91.2, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "cr2-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 91600000, "frequency_mhz": 91.6, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 },
+        { "id": "cr2-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 92100000, "frequency_mhz": 92.1, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "rthk1",
+      "name": "RTHK Radio 1 (香港電台第一台)",
+      "region": "Hong Kong",
+      "language": "Cantonese",
+      "category": "News & Public Affairs",
+      "transmitters": [
+        { "id": "rthk1-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 92600000, "frequency_mhz": 92.6, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "rthk1-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 92900000, "frequency_mhz": 92.9, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "rthk1-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 93200000, "frequency_mhz": 93.2, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "rthk1-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 93400000, "frequency_mhz": 93.4, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "rthk1-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 93500000, "frequency_mhz": 93.5, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "rthk1-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 93600000, "frequency_mhz": 93.6, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 },
+        { "id": "rthk1-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 94400000, "frequency_mhz": 94.4, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "rthk2",
+      "name": "RTHK Radio 2 (香港電台第二台)",
+      "region": "Hong Kong",
+      "language": "Cantonese",
+      "category": "Music & Entertainment",
+      "transmitters": [
+        { "id": "rthk2-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 94800000, "frequency_mhz": 94.8, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "rthk2-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 95300000, "frequency_mhz": 95.3, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "rthk2-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 95600000, "frequency_mhz": 95.6, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "rthk2-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 96000000, "frequency_mhz": 96.0, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 },
+        { "id": "rthk2-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 96300000, "frequency_mhz": 96.3, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "rthk2-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 96400000, "frequency_mhz": 96.4, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "rthk2-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 96900000, "frequency_mhz": 96.9, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "rthk4",
+      "name": "RTHK Radio 4 (香港電台第四台)",
+      "region": "Hong Kong",
+      "language": "Bilingual",
+      "category": "Classical & Arts",
+      "transmitters": [
+        { "id": "rthk4-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 97600000, "frequency_mhz": 97.6, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "rthk4-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 97800000, "frequency_mhz": 97.8, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "rthk4-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 98100000, "frequency_mhz": 98.1, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "rthk4-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 98200000, "frequency_mhz": 98.2, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 },
+        { "id": "rthk4-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 98400000, "frequency_mhz": 98.4, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "rthk4-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 98700000, "frequency_mhz": 98.7, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "rthk4-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 98900000, "frequency_mhz": 98.9, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "metro-info",
+      "name": "Metro Info (新城知訊台)",
+      "region": "Hong Kong",
+      "language": "Cantonese",
+      "category": "Lifestyle & Pop",
+      "transmitters": [
+        { "id": "minfo-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 99700000, "frequency_mhz": 99.7, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "minfo-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 100000000, "frequency_mhz": 100.0, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "minfo-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 100400000, "frequency_mhz": 100.4, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "minfo-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 100500000, "frequency_mhz": 100.5, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "minfo-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 101600000, "frequency_mhz": 101.6, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "minfo-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 101800000, "frequency_mhz": 101.8, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 },
+        { "id": "minfo-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 102100000, "frequency_mhz": 102.1, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 }
+      ]
+    },
+    {
+      "id": "metro-finance",
+      "name": "Metro Finance (新城財經台)",
+      "region": "Hong Kong",
+      "language": "Cantonese",
+      "category": "Finance & Markets",
+      "transmitters": [
+        { "id": "mfin-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 102400000, "frequency_mhz": 102.4, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "mfin-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 102500000, "frequency_mhz": 102.5, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "mfin-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 104000000, "frequency_mhz": 104.0, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "mfin-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 104500000, "frequency_mhz": 104.5, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 },
+        { "id": "mfin-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 104700000, "frequency_mhz": 104.7, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "mfin-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 105500000, "frequency_mhz": 105.5, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "mfin-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 106300000, "frequency_mhz": 106.3, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "rthk-rgb",
+      "name": "RTHK Radio the Greater Bay (大灣區之聲)",
+      "region": "Hong Kong",
+      "language": "Cantonese / Putonghua",
+      "category": "Regional & Culture",
+      "transmitters": [
+        { "id": "rgb-gough", "site": "Mount Gough", "area": "HK Island / Harbour", "frequency_hz": 102800000, "frequency_mhz": 102.8, "lat": 22.2697, "lon": 114.1603, "erp_kw": 10.0 },
+        { "id": "rgb-golden", "site": "Golden Hill", "area": "Kwai Tsing / Tsuen Wan", "frequency_hz": 103700000, "frequency_mhz": 103.7, "lat": 22.3694, "lon": 114.1444, "erp_kw": 3.0 },
+        { "id": "rgb-beacon", "site": "Beacon Hill", "area": "Kowloon / Sha Tin", "frequency_hz": 104400000, "frequency_mhz": 104.4, "lat": 22.3539, "lon": 114.1708, "erp_kw": 3.0 },
+        { "id": "rgb-kln", "site": "Kowloon Peak", "area": "East Kowloon / Sai Kung", "frequency_hz": 105100000, "frequency_mhz": 105.1, "lat": 22.3456, "lon": 114.2225, "erp_kw": 10.0 },
+        { "id": "rgb-cloudy", "site": "Cloudy Hill", "area": "Tai Po / North", "frequency_hz": 106600000, "frequency_mhz": 106.6, "lat": 22.4633, "lon": 114.1658, "erp_kw": 3.0 },
+        { "id": "rgb-castle", "site": "Castle Peak", "area": "Tuen Mun / NW NT", "frequency_hz": 106800000, "frequency_mhz": 106.8, "lat": 22.3900, "lon": 113.9522, "erp_kw": 3.0 },
+        { "id": "rgb-lamma", "site": "Lamma Island", "area": "South HK / Islands", "frequency_hz": 107300000, "frequency_mhz": 107.3, "lat": 22.2039, "lon": 114.1294, "erp_kw": 2.0 }
+      ]
+    },
+    {
+      "id": "rthk3-fm",
+      "name": "RTHK Radio 3 (English FM Fill-in)",
+      "region": "Hong Kong",
+      "language": "English",
+      "category": "English News & Music",
+      "transmitters": [
+        { "id": "rthk3-nicholson", "site": "Mount Nicholson", "area": "Happy Valley / Mid-Levels", "frequency_hz": 97900000, "frequency_mhz": 97.9, "lat": 22.2630, "lon": 114.1830, "erp_kw": 0.4 },
+        { "id": "rthk3-chk", "site": "Chung Hom Kok", "area": "Hong Kong South", "frequency_hz": 106800000, "frequency_mhz": 106.8, "lat": 22.2160, "lon": 114.2050, "erp_kw": 0.3 },
+        { "id": "rthk3-tko", "site": "Tseung Kwan O / TSW", "area": "TKO & Tin Shui Wai fill-in", "frequency_hz": 107800000, "frequency_mhz": 107.8, "lat": 22.3130, "lon": 114.2650, "erp_kw": 0.3 }
+      ]
+    },
+    {
+      "id": "rthk5-fm",
+      "name": "RTHK Radio 5 (FM Fill-in)",
+      "region": "Hong Kong",
+      "language": "Cantonese",
+      "category": "Opera & Culture",
+      "transmitters": [
+        { "id": "rthk5-nicholson", "site": "Mount Nicholson", "area": "Happy Valley / Wan Chai", "frequency_hz": 95200000, "frequency_mhz": 95.2, "lat": 22.2630, "lon": 114.1830, "erp_kw": 0.4 },
+        { "id": "rthk5-tko", "site": "Tseung Kwan O", "area": "TKO fill-in", "frequency_hz": 99400000, "frequency_mhz": 99.4, "lat": 22.3130, "lon": 114.2650, "erp_kw": 0.3 },
+        { "id": "rthk5-tsw", "site": "Tin Shui Wai", "area": "NW New Territories", "frequency_hz": 92300000, "frequency_mhz": 92.3, "lat": 22.4560, "lon": 114.0020, "erp_kw": 0.3 },
+        { "id": "rthk5-castle", "site": "Castle Peak", "area": "Tuen Mun fill-in", "frequency_hz": 97300000, "frequency_mhz": 97.3, "lat": 22.3900, "lon": 113.9522, "erp_kw": 0.3 },
+        { "id": "rthk5-yl", "site": "Yuen Long / Tuen Mun", "area": "West NT fill-in", "frequency_hz": 106800000, "frequency_mhz": 106.8, "lat": 22.4450, "lon": 114.0220, "erp_kw": 0.3 }
+      ]
+    },
+    {
+      "id": "rthk-pth-fm",
+      "name": "RTHK Putonghua Channel (普通話台 FM Fill-in)",
+      "region": "Hong Kong",
+      "language": "Putonghua",
+      "category": "Mandarin News",
+      "transmitters": [
+        { "id": "pth-nicholson", "site": "Mount Nicholson", "area": "Causeway Bay / Wan Chai", "frequency_hz": 100900000, "frequency_mhz": 100.9, "lat": 22.2630, "lon": 114.1830, "erp_kw": 0.4 },
+        { "id": "pth-tko", "site": "Tseung Kwan O", "area": "TKO fill-in", "frequency_hz": 103300000, "frequency_mhz": 103.3, "lat": 22.3130, "lon": 114.2650, "erp_kw": 0.3 },
+        { "id": "pth-tsw", "site": "Tin Shui Wai", "area": "NW NT fill-in", "frequency_hz": 99400000, "frequency_mhz": 99.4, "lat": 22.4560, "lon": 114.0020, "erp_kw": 0.3 }
+      ]
+    },
+    {
+      "id": "cnr-bay",
+      "name": "CNR Voice of the Greater Bay (深圳梧桐山)",
+      "region": "Shenzhen Spillover",
+      "language": "Cantonese",
+      "category": "Regional Spillover",
+      "transmitters": [
+        { "id": "cnr-878", "site": "Wutong Mountain", "area": "Shenzhen / North HK", "frequency_hz": 87800000, "frequency_mhz": 87.8, "lat": 22.5780, "lon": 114.2120, "erp_kw": 10.0 },
+        { "id": "cnr-1012", "site": "Wutong Mountain (Alt)", "area": "Shenzhen / East NT", "frequency_hz": 101200000, "frequency_mhz": 101.2, "lat": 22.5780, "lon": 114.2120, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "sz-music",
+      "name": "Shenzhen Radio Music Feiyang 97.1 (飛揚971)",
+      "region": "Shenzhen Spillover",
+      "language": "Mandarin",
+      "category": "Regional Spillover",
+      "transmitters": [
+        { "id": "sz-971", "site": "Wutong Mountain", "area": "Shenzhen / North HK", "frequency_hz": 97100000, "frequency_mhz": 97.1, "lat": 22.5780, "lon": 114.2120, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "sz-news",
+      "name": "Shenzhen News & Living (先鋒898 / 94.2 / 106.2)",
+      "region": "Shenzhen Spillover",
+      "language": "Mandarin",
+      "category": "Regional Spillover",
+      "transmitters": [
+        { "id": "sz-898", "site": "Wutong Mtn (News 89.8)", "area": "Shenzhen / North HK", "frequency_hz": 89800000, "frequency_mhz": 89.8, "lat": 22.5780, "lon": 114.2120, "erp_kw": 10.0 },
+        { "id": "sz-942", "site": "Wutong Mtn (Living 94.2)", "area": "Shenzhen / North HK", "frequency_hz": 94200000, "frequency_mhz": 94.2, "lat": 22.5780, "lon": 114.2120, "erp_kw": 10.0 },
+        { "id": "sz-1062", "site": "Wutong Mtn (Traffic 106.2)", "area": "Shenzhen / North HK", "frequency_hz": 106200000, "frequency_mhz": 106.2, "lat": 22.5780, "lon": 114.2120, "erp_kw": 10.0 }
+      ]
+    },
+    {
+      "id": "macau-radio",
+      "name": "Macau FM Spillover (Rádio Macau / Vilaverde)",
+      "region": "Macau Spillover",
+      "language": "Cantonese / Portuguese",
+      "category": "Regional Spillover",
+      "transmitters": [
+        { "id": "macau-1007", "site": "Guia Hill (TDM Chinese)", "area": "West HK / Lantau", "frequency_hz": 100700000, "frequency_mhz": 100.7, "lat": 22.1967, "lon": 113.5497, "erp_kw": 3.0 },
+        { "id": "macau-980", "site": "Guia Hill (TDM Portuguese)", "area": "West HK / Lantau", "frequency_hz": 98000000, "frequency_mhz": 98.0, "lat": 22.1967, "lon": 113.5497, "erp_kw": 3.0 },
+        { "id": "macau-995", "site": "Coloane (Vilaverde)", "area": "South Lantau / Islands", "frequency_hz": 99500000, "frequency_mhz": 99.5, "lat": 22.1260, "lon": 113.5620, "erp_kw": 2.0 }
+      ]
+    }
+  ],
   "lists": {
     "HK - Aviation Weather": {
       "showOnWaterfall": true,

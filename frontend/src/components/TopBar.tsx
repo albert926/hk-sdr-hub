@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Leaf,
   Plane,
   Power,
   Radio,
+  Satellite,
   Ship,
   SlidersHorizontal,
   Zap,
@@ -12,18 +14,21 @@ import { AppMode, HardwareStatus } from '../types';
 
 interface TopBarProps {
   status: HardwareStatus | null;
+  viewMode: 'adsb' | 'ais' | 'radio' | 'gps';
   busyMode: AppMode | null;
   gainDraft: number;
   onGainDraftChange: (v: number) => void;
   onGainCommit: (v: number) => void;
-  onSelectMode: (mode: 'adsb' | 'ais' | 'radio') => void;
+  onSelectMode: (mode: 'adsb' | 'ais' | 'radio' | 'gps') => void;
   onReleaseDongle: () => void;
   onToggleBiasT: (enable: boolean) => Promise<void>;
+  onToggleEcoMode: (enable: boolean) => Promise<void>;
   onRetry: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   status,
+  viewMode,
   busyMode,
   gainDraft,
   onGainDraftChange,
@@ -31,6 +36,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectMode,
   onReleaseDongle,
   onToggleBiasT,
+  onToggleEcoMode,
   onRetry,
 }) => {
   const [biasPopoverOpen, setBiasPopoverOpen] = useState(false);
@@ -52,6 +58,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   const activeMode = status?.mode ?? 'idle';
   const dongleConnected = status?.dongle_connected ?? false;
   const biasT = status?.bias_t ?? false;
+  const ecoMode = status?.eco_mode ?? false;
   const conflict = status?.usb_conflict ?? null;
 
   let statusDotColor = 'bg-[#85858b]';
@@ -65,13 +72,13 @@ export const TopBar: React.FC<TopBarProps> = ({
       statusText = status.sdrpp_running ? 'Held by SDR++' : 'USB busy';
     } else if (status.released_for_sdrpp) {
       statusDotColor = 'bg-[#85858b]';
-      statusText = 'Released for SDR++';
+      statusText = 'Released';
     } else if (activeMode !== 'idle') {
       statusDotColor = 'bg-[#4cc38a]';
-      statusText = 'Blog V4L active';
+      statusText = 'V4L active';
     } else {
       statusDotColor = 'bg-[#4cc38a]';
-      statusText = 'Blog V4L ready';
+      statusText = 'V4L ready';
     }
   }
 
@@ -82,14 +89,16 @@ export const TopBar: React.FC<TopBarProps> = ({
     : '2.4 MS/s';
 
   const modeButtons: {
-    id: 'adsb' | 'ais' | 'radio';
+    id: 'adsb' | 'ais' | 'radio' | 'gps';
     label: string;
+    shortLabel: string;
     shortcut: string;
     Icon: React.FC<{ className?: string }>;
   }[] = [
-    { id: 'adsb', label: 'ADS-B 1090', shortcut: '1', Icon: Plane },
-    { id: 'ais', label: 'Marine AIS 162', shortcut: '2', Icon: Ship },
-    { id: 'radio', label: 'Radio & ATC', shortcut: '3', Icon: Radio },
+    { id: 'adsb', label: 'ADS-B 1090', shortLabel: 'ADS-B', shortcut: '1', Icon: Plane },
+    { id: 'ais', label: 'Marine AIS 162', shortLabel: 'AIS', shortcut: '2', Icon: Ship },
+    { id: 'radio', label: 'Radio & ATC', shortLabel: 'Radio', shortcut: '3', Icon: Radio },
+    { id: 'gps', label: 'GPS 1575', shortLabel: 'GPS', shortcut: '4', Icon: Satellite },
   ];
 
   const handleConfirmBias = async (next: boolean) => {
@@ -104,9 +113,10 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="shrink-0 bg-[#141415] border-b border-[#ededed]/[0.08] z-30">
-      <div className="h-14 px-4 flex items-center justify-between gap-4">
-        <div className="flex items-center gap-4 min-w-0">
-          <div className="flex items-center gap-2.5 shrink-0">
+      <div className="h-14 px-3 md:px-4 flex items-center justify-between gap-3">
+        {/* Left: Brand + Desktop Mode Switcher */}
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2 shrink-0">
             <svg
               width="20"
               height="20"
@@ -134,14 +144,15 @@ export const TopBar: React.FC<TopBarProps> = ({
             </span>
           </div>
 
-          <div className="h-5 w-px bg-[#ededed]/[0.08] shrink-0 hidden sm:block" />
+          <div className="h-5 w-px bg-[#ededed]/[0.08] shrink-0 hidden md:block" />
 
           <nav
             aria-label="Receiver modes"
-            className="flex items-center gap-1 p-1 rounded-[10px] bg-[#0f0f10] border border-[#ededed]/[0.08]"
+            className="hidden md:flex items-center gap-1 p-1 rounded-[10px] bg-[#0f0f10] border border-[#ededed]/[0.08]"
           >
             {modeButtons.map(({ id, label, shortcut, Icon }) => {
-              const isActive = activeMode === id;
+              const isSelected = viewMode === id;
+              const isHardwareRunning = activeMode === id;
               const isLoading = busyMode === id;
               return (
                 <button
@@ -149,19 +160,23 @@ export const TopBar: React.FC<TopBarProps> = ({
                   type="button"
                   onClick={() => onSelectMode(id)}
                   disabled={busyMode !== null}
-                  className={`h-8 px-3 rounded-[8px] flex items-center gap-2 text-[13px] font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
-                    isActive
+                  className={`h-8 px-2.5 lg:px-3 rounded-[8px] flex items-center gap-2 text-[13px] font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
+                    isSelected
                       ? 'bg-[#232325] text-[#ededed] border border-[#ededed]/[0.12]'
                       : 'text-[#a1a1a6] hover:text-[#ededed] hover:bg-[#19191b] border border-transparent'
                   } ${isLoading ? 'opacity-65' : ''}`}
                 >
                   <Icon
                     className={`w-4 h-4 stroke-[1.5] ${
-                      isActive ? 'text-[#38a3b8]' : 'text-[#85858b]'
+                      isHardwareRunning
+                        ? 'text-[#4cc38a]'
+                        : isSelected
+                          ? 'text-[#38a3b8]'
+                          : 'text-[#85858b]'
                     }`}
                   />
                   <span>{isLoading ? 'Switching...' : label}</span>
-                  <kbd className="hidden xl:inline-flex items-center justify-center min-w-[20px] h-5 px-1 text-[11px] font-mono-num text-[#85858b] bg-[#141415] border border-[#ededed]/[0.08] rounded-[4px]">
+                  <kbd className="hidden 2xl:inline-flex items-center justify-center min-w-[20px] h-5 px-1 text-[11px] font-mono-num text-[#85858b] bg-[#141415] border border-[#ededed]/[0.08] rounded-[4px]">
                     {shortcut}
                   </kbd>
                 </button>
@@ -170,21 +185,24 @@ export const TopBar: React.FC<TopBarProps> = ({
           </nav>
         </div>
 
+        {/* Right: Hardware telemetry & controls */}
         <div className="flex items-center gap-2 shrink-0">
+          {/* V4L Live status */}
           <div
-            className="hidden md:flex items-center gap-2 px-3 h-8 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08]"
+            className="flex items-center gap-2 px-2.5 h-8 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08]"
             title={status?.dongle_name || 'RTL-SDR Blog V4L'}
           >
             <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
             <span className="text-[12px] text-[#ededed] whitespace-nowrap">{statusText}</span>
-            <span className="text-[12px] text-[#85858b] font-mono-num border-l border-[#ededed]/[0.08] pl-2">
+            <span className="hidden lg:inline text-[12px] text-[#85858b] font-mono-num border-l border-[#ededed]/[0.08] pl-2">
               {sampleRateLabel}
             </span>
           </div>
 
-          <div className="flex items-center gap-2 px-3 h-8 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08]">
+          {/* Gain slider (desktop/tablet) */}
+          <div className="hidden sm:flex items-center gap-2 px-2.5 h-8 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08]">
             <SlidersHorizontal className="w-4 h-4 text-[#85858b] stroke-[1.5] shrink-0" />
-            <label htmlFor="topbar-gain" className="text-[12px] text-[#a1a1a6] whitespace-nowrap">
+            <label htmlFor="topbar-gain" className="hidden lg:inline text-[12px] text-[#a1a1a6]">
               Gain
             </label>
             <input
@@ -198,19 +216,35 @@ export const TopBar: React.FC<TopBarProps> = ({
               onMouseUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
               onTouchEnd={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
               onKeyUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
-              className="hk-slider w-20 lg:w-24"
+              className="hk-slider w-16 lg:w-20"
               aria-label="RF tuner gain in dB"
             />
-            <span className="text-[12px] font-mono-num text-[#ededed] w-14 text-right">
+            <span className="text-[12px] font-mono-num text-[#ededed] w-13 text-right">
               {gainDraft.toFixed(1)} dB
             </span>
           </div>
 
+          {/* Eco / Pi Zero 2 W battery mode toggle */}
+          <button
+            type="button"
+            onClick={() => void onToggleEcoMode(!ecoMode)}
+            className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
+              ecoMode
+                ? 'bg-[#4cc38a]/15 text-[#4cc38a] border-[#4cc38a]/35'
+                : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
+            }`}
+            title="Eco mode: 256 kS/s waterfall & 24 kHz audio for Pi Zero 2 W / battery"
+          >
+            <Leaf className="w-4 h-4 stroke-[1.5]" />
+            <span className="hidden sm:inline">{ecoMode ? 'Eco on' : 'Eco'}</span>
+          </button>
+
+          {/* Bias-T guarded toggle */}
           <div className="relative" ref={popoverRef}>
             <button
               type="button"
               onClick={() => setBiasPopoverOpen((o) => !o)}
-              className={`h-8 px-3 rounded-[8px] flex items-center gap-2 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
+              className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
                 biasT
                   ? 'bg-[#d99b26]/15 text-[#d99b26] border-[#d99b26]/40'
                   : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
@@ -218,7 +252,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               title="Bias-T DC power (off by default)"
             >
               <Zap className="w-4 h-4 stroke-[1.5]" />
-              <span>{biasT ? 'Bias-T on' : 'Bias-T off'}</span>
+              <span className="hidden lg:inline">{biasT ? 'Bias-T on' : 'Bias-T off'}</span>
             </button>
 
             {biasPopoverOpen && (
@@ -227,16 +261,15 @@ export const TopBar: React.FC<TopBarProps> = ({
                 aria-label="Bias-T power control"
                 className="absolute right-0 mt-2 w-80 p-4 rounded-[12px] bg-[#19191b] border border-[#ededed]/[0.14] shadow-xl z-50"
               >
-                <div className="flex items-start gap-2.5">
+                <div className="flex items-start gap-3">
                   <AlertTriangle className="w-4 h-4 text-[#d99b26] stroke-[1.5] shrink-0 mt-0.5" />
                   <div className="space-y-2">
                     <p className="text-[13px] font-medium text-[#ededed]">
                       Bias-T DC power (+4.5 V)
                     </p>
                     <p className="text-[12px] leading-[18px] text-[#a1a1a6]">
-                      Keep Bias-T off for the stock telescopic dipole or passive antennas. Enabling
-                      Bias-T on a DC-shorted passive loop can overload the V4L port. Only enable
-                      for a powered LNA or active antenna.
+                      Keep Bias-T off for the stock telescopic dipole. Only enable Bias-T when a
+                      powered LNA or active GPS patch antenna is connected.
                     </p>
                     <div className="pt-1 flex items-center justify-end gap-2">
                       <button
@@ -272,18 +305,20 @@ export const TopBar: React.FC<TopBarProps> = ({
             )}
           </div>
 
+          {/* Release for SDR++ */}
           <button
             type="button"
             onClick={onReleaseDongle}
-            className="h-8 px-3 rounded-[8px] flex items-center gap-2 text-[12px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#ededed] border border-[#ededed]/[0.1] transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8]"
+            className="h-8 px-2.5 lg:px-3 rounded-[8px] flex items-center gap-2 text-[12px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#ededed] border border-[#ededed]/[0.1] transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8]"
             title="Stop active decoder and release USB interface for SDR++"
           >
             <Power className="w-4 h-4 text-[#85858b] stroke-[1.5]" />
-            <span>Release for SDR++</span>
+            <span className="hidden md:inline">Release for SDR++</span>
           </button>
         </div>
       </div>
 
+      {/* Inline conflict / status recovery strip */}
       {(conflict || status?.released_for_sdrpp) && (
         <div
           className={`px-4 py-2 border-t flex items-center justify-between gap-4 text-[13px] ${
@@ -304,19 +339,18 @@ export const TopBar: React.FC<TopBarProps> = ({
                     : 'text-[#85858b]'
               }`}
             />
-            <span className="leading-[18px]">
+            <span className="leading-[18px] truncate">
               {conflict === 'sdrpp_busy' &&
-                'SDR++.app currently holds the V4L USB interface. Stop playback or quit SDR++ before starting a dashboard mode.'}
+                'SDR++.app holds the V4L USB interface — stop playback or quit SDR++ before starting a mode'}
               {conflict === 'usb_busy' &&
-                (status?.last_error ||
-                  'V4L USB interface is held by another process. Close it and retry.')}
+                (status?.last_error || 'V4L USB interface is held by another process — close it and retry')}
               {conflict === 'device_missing' &&
-                'No RTL-SDR Blog V4L detected on USB. Connect the dongle to an Apple Silicon USB port and retry.'}
+                'No RTL-SDR Blog V4L detected on USB — connect the dongle and retry'}
               {conflict === 'decoder_error' &&
-                (status?.last_error || 'Decoder stopped unexpectedly. Check antenna and gain, then retry.')}
+                (status?.last_error || 'Decoder stopped unexpectedly — check antenna and gain, then retry')}
               {!conflict &&
                 status?.released_for_sdrpp &&
-                'Dongle released and idle. You can open SDR++ now, or pick ADS-B, Marine AIS, or Radio above to reclaim it.'}
+                'Dongle released for SDR++ — open SDR++ now, or select a mode above to reclaim it'}
             </span>
           </div>
           {conflict && (

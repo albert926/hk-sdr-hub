@@ -1,4 +1,4 @@
-import { HardwareStatus, PresetsPayload } from './types';
+import { FmNetwork, GpsSnapshot, HardwareStatus, PresetsPayload } from './types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -31,6 +31,24 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(gain_db !== undefined ? { gain_db } : {}),
     }),
+  startGps: (gain_db?: number) =>
+    requestJson<{ status: HardwareStatus; gps: GpsSnapshot }>('/api/mode/gps', {
+      method: 'POST',
+      body: JSON.stringify(gain_db !== undefined ? { gain_db } : {}),
+    }),
+  locateViaGps: () =>
+    requestJson<{ gps: GpsSnapshot; resumed_mode: string; status: HardwareStatus }>('/api/gps/locate', {
+      method: 'POST',
+    }),
+  setLocation: (lat: number, lon: number, source = 'browser') =>
+    requestJson<{ status: HardwareStatus; fm_networks: FmNetwork[] }>('/api/location', {
+      method: 'POST',
+      body: JSON.stringify({ lat, lon, source }),
+    }),
+  scanFmBand: () =>
+    requestJson<{ scanned_count: number; fm_networks: FmNetwork[] }>('/api/radio/scan-fm', {
+      method: 'POST',
+    }),
   tuneRadio: (params: {
     frequency_hz: number;
     mode: string;
@@ -49,6 +67,7 @@ export const api = {
     squelch_db?: number;
     bias_t?: boolean;
     confirm_bias_t?: boolean;
+    eco_mode?: boolean;
   }) =>
     requestJson<HardwareStatus>('/api/hardware/settings', {
       method: 'POST',

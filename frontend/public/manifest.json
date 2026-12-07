@@ -1,0 +1,9 @@
+{
+  "name": "HK SDR Hub",
+  "short_name": "HK SDR",
+  "description": "Hong Kong RTL-SDR Blog V4L dashboard for ADS-B, Marine AIS, FM/ATC Radio, and GPS L1",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0f0f10",
+  "theme_color": "#141415"
+}

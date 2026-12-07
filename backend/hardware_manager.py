@@ -1,20 +1,23 @@
-"""Single-owner hardware manager for the RTL-SDR Blog V4L dongle."""
+"""Single-owner hardware manager for the RTL-SDR Blog V4L dongle (macOS & Linux)."""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import re
 import subprocess
+from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, Optional, Set
 
 from backend.config import (
     DEFAULT_SAMPLE_RATE,
+    HK_CENTER_LAT,
+    HK_CENTER_LON,
+    IS_MACOS,
     LIBRTLSDR_PATH,
     MAX_STABLE_SAMPLE_RATE,
     SDRPP_PROCESS_PATTERN,
+    detect_eco_default,
     get_antenna_coach,
-    load_presets,
 )
 
 StatusListener = Callable[[Dict[str, Any]], Coroutine[Any, Any, None]]
@@ -29,53 +32,85 @@ def check_v4l_driver_verified() -> bool:
 
 def probe_usb_and_sdrpp() -> Dict[str, Any]:
     """Non-invasively inspect USB device presence, USB interface holder, and SDR++ status."""
-    ioreg = subprocess.run(["ioreg", "-p", "IOUSB", "-w", "0"], capture_output=True, text=True).stdout
-    dongle_connected = ("Blog V4L" in ioreg) or ("RTL2838" in ioreg) or ("2838" in ioreg)
-    dongle_name = "RTL-SDR Blog V4L (R828S)" if "Blog V4L" in ioreg else ("RTL2838U SDR" if dongle_connected else "Not detected")
+    if IS_MACOS:
+        ioreg = subprocess.run(["ioreg", "-p", "IOUSB", "-w", "0"], capture_output=True, text=True).stdout
+        dongle_connected = ("Blog V4L" in ioreg) or ("RTL2838" in ioreg) or ("2838" in ioreg)
+        dongle_name = (
+            "RTL-SDR Blog V4L (R828S)"
+            if "Blog V4L" in ioreg
+            else ("RTL2838U SDR" if dongle_connected else "Not detected")
+        )
+        pgrep = subprocess.run(["pgrep", "-f", SDRPP_PROCESS_PATTERN], capture_output=True, text=True)
+        sdrpp_running = pgrep.returncode == 0
 
-    # Check if SDR++.app is running
-    pgrep = subprocess.run(["pgrep", "-f", SDRPP_PROCESS_PATTERN], capture_output=True, text=True)
-    sdrpp_running = pgrep.returncode == 0
+        usb_holder: Optional[str] = None
+        if dongle_connected:
+            detail = subprocess.run(["ioreg", "-r", "-n", "Blog V4L", "-l"], capture_output=True, text=True).stdout
+            m = re.search(r"Bulk-In, Interface@0.*?(?=\+-o\s|\Z)", detail, re.DOTALL)
+            if m:
+                clients = re.findall(r"\+-o\s+([^\s<]+)\s+<class AppleUSBHostInterfaceUserClient", m.group(0))
+                if clients:
+                    usb_holder = ", ".join(clients)
+        return {
+            "dongle_connected": dongle_connected,
+            "dongle_name": dongle_name,
+            "sdrpp_running": sdrpp_running,
+            "usb_holder": usb_holder,
+        }
 
-    # Check which user-space process currently holds Bulk-In Interface@0 if any
-    usb_holder: Optional[str] = None
-    if dongle_connected:
-        detail = subprocess.run(["ioreg", "-r", "-n", "Blog V4L", "-l"], capture_output=True, text=True).stdout
-        m = re.search(r"Bulk-In, Interface@0.*?(?=\+-o\s|\Z)", detail, re.DOTALL)
-        if m:
-            clients = re.findall(r"\+-o\s+([^\s<]+)\s+<class AppleUSBHostInterfaceUserClient", m.group(0))
-            if clients:
-                usb_holder = ", ".join(clients)
+    # Linux (e.g. Raspberry Pi Zero 2 W): inspect sysfs USB devices cleanly without claiming USB
+    dongle_connected = False
+    dongle_name = "Not detected"
+    usb_dir = Path("/sys/bus/usb/devices")
+    if usb_dir.exists():
+        for dev in usb_dir.iterdir():
+            vid_file = dev / "idVendor"
+            pid_file = dev / "idProduct"
+            if vid_file.exists() and pid_file.exists():
+                try:
+                    vid = vid_file.read_text().strip().lower()
+                    pid = pid_file.read_text().strip().lower()
+                    if vid == "0bda" and pid in ("2838", "2832"):
+                        dongle_connected = True
+                        prod_file = dev / "product"
+                        dongle_name = prod_file.read_text().strip() if prod_file.exists() else "RTL-SDR Blog V4L"
+                        break
+                except Exception:
+                    pass
 
     return {
         "dongle_connected": dongle_connected,
         "dongle_name": dongle_name,
-        "sdrpp_running": sdrpp_running,
-        "usb_holder": usb_holder,
+        "sdrpp_running": False,
+        "usb_holder": None,
     }
 
 
 class HardwareManager:
-    """Enforces single-dongle ownership across ADS-B, Marine AIS, Radio, and SDR++."""
+    """Enforces single-dongle ownership across ADS-B, Marine AIS, Radio, GPS, and SDR++."""
 
     def __init__(self) -> None:
         self._lock = asyncio.Lock()
         self._listeners: Set[StatusListener] = set()
         self._driver_v4l_verified = check_v4l_driver_verified()
-        self._presets = load_presets()
 
         self.mode: str = "idle"
         self.gain_db: float = 28.0
         self.sample_rate_hz: int = DEFAULT_SAMPLE_RATE
         self.bias_t: bool = False  # Strictly OFF by default
         self.direct_sampling: bool = False  # NEVER enabled on V4L
+        self.eco_mode: bool = detect_eco_default()
 
-        self.active_freq_hz: Optional[int] = 119100000
-        self.radio_mode: str = "AM"
-        self.bandwidth_hz: int = 10000
-        self.squelch_db: float = -55.0
-        self.active_preset_id: Optional[str] = "hk-approach-primary"
-        self.active_preset_name: Optional[str] = "Hong Kong Approach (Primary)"
+        self.active_freq_hz: Optional[int] = 94800000
+        self.radio_mode: str = "WFM"
+        self.bandwidth_hz: int = 200000
+        self.squelch_db: float = -75.0
+        self.active_preset_id: Optional[str] = "rthk2-gough"
+        self.active_preset_name: Optional[str] = "RTHK Radio 2 (Mt Gough)"
+
+        self.user_lat: float = HK_CENTER_LAT
+        self.user_lon: float = HK_CENTER_LON
+        self.location_source: str = "default_hk"
 
         self.dongle_connected: bool = False
         self.dongle_name: str = "Checking..."
@@ -85,7 +120,6 @@ class HardwareManager:
         self.last_error: Optional[str] = None
         self.released_for_sdrpp: bool = False
 
-        # Service hooks wired by main.py
         self._stop_callbacks: Dict[str, Callable[[], Coroutine[Any, Any, None]]] = {}
 
     def register_stop_callback(self, mode_name: str, cb: Callable[[], Coroutine[Any, Any, None]]) -> None:
@@ -126,6 +160,8 @@ class HardwareManager:
             coach_freq = 1090000000
         elif self.mode == "ais":
             coach_freq = 162000000
+        elif self.mode == "gps":
+            coach_freq = 1575420000
 
         return {
             "mode": self.mode,
@@ -133,12 +169,16 @@ class HardwareManager:
             "sample_rate_hz": min(self.sample_rate_hz, MAX_STABLE_SAMPLE_RATE),
             "bias_t": bool(self.bias_t),
             "direct_sampling": False,
+            "eco_mode": bool(self.eco_mode),
             "active_freq_hz": self.active_freq_hz,
             "radio_mode": self.radio_mode,
             "bandwidth_hz": self.bandwidth_hz,
             "squelch_db": self.squelch_db,
             "active_preset_id": self.active_preset_id,
             "active_preset_name": self.active_preset_name,
+            "user_lat": round(self.user_lat, 5),
+            "user_lon": round(self.user_lon, 5),
+            "location_source": self.location_source,
             "dongle_connected": self.dongle_connected,
             "dongle_name": self.dongle_name,
             "sdrpp_running": self.sdrpp_running,
@@ -147,6 +187,7 @@ class HardwareManager:
             "last_error": self.last_error,
             "released_for_sdrpp": self.released_for_sdrpp,
             "driver_v4l_verified": self._driver_v4l_verified,
+            "platform": "macos" if IS_MACOS else "linux",
             "antenna_coach": get_antenna_coach(self.mode, coach_freq),
         }
 
@@ -181,12 +222,11 @@ class HardwareManager:
             self.last_error = message.strip()
 
     async def stop_all_decoders(self) -> None:
-        for name, cb in self._stop_callbacks.items():
+        for cb in self._stop_callbacks.values():
             try:
                 await cb()
             except Exception:
                 pass
-        # Allow libusb on macOS a short moment to complete interface release
         await asyncio.sleep(0.25)
 
     async def release_for_sdrpp(self) -> Dict[str, Any]:

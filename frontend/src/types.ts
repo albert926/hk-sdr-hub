@@ -1,7 +1,7 @@
-export type AppMode = 'idle' | 'adsb' | 'ais' | 'radio';
+export type AppMode = 'idle' | 'adsb' | 'ais' | 'radio' | 'gps';
 
 export interface AntennaCoachProfile {
-  id: 'adsb' | 'marine' | 'airband' | 'fm' | 'hf';
+  id: 'adsb' | 'marine' | 'airband' | 'fm' | 'hf' | 'gps';
   label: string;
   freq_range_mhz: string;
   leg_cm_min: number;
@@ -26,12 +26,16 @@ export interface HardwareStatus {
   sample_rate_hz: number;
   bias_t: boolean;
   direct_sampling: boolean;
+  eco_mode: boolean;
   active_freq_hz: number | null;
   radio_mode: string;
   bandwidth_hz: number;
   squelch_db: number;
   active_preset_id: string | null;
   active_preset_name: string | null;
+  user_lat: number;
+  user_lon: number;
+  location_source: string;
   dongle_connected: boolean;
   dongle_name: string;
   sdrpp_running: boolean;
@@ -40,6 +44,7 @@ export interface HardwareStatus {
   last_error: string | null;
   released_for_sdrpp: boolean;
   driver_v4l_verified: boolean;
+  platform?: string;
   antenna_coach: AntennaCoachProfile;
 }
 
@@ -59,6 +64,32 @@ export interface PresetChannel {
   notes: string;
 }
 
+export interface FmTransmitter {
+  id: string;
+  site: string;
+  area: string;
+  frequency_hz: number;
+  frequency_mhz: number;
+  lat: number;
+  lon: number;
+  erp_kw: number;
+  distance_km: number;
+  est_strength_pct: number;
+  measured_dbfs: number | null;
+  measured_pct: number | null;
+  signal_bars: number;
+}
+
+export interface FmNetwork {
+  id: string;
+  name: string;
+  region: string;
+  language: string;
+  category: string;
+  best_tx: FmTransmitter | null;
+  transmitters: FmTransmitter[];
+}
+
 export interface PresetsPayload {
   version: string;
   region: string;
@@ -69,6 +100,7 @@ export interface PresetsPayload {
   };
   antenna_profiles: Record<string, AntennaCoachProfile>;
   channels: PresetChannel[];
+  fm_networks: FmNetwork[];
 }
 
 export interface AircraftRecord {
@@ -138,4 +170,36 @@ export interface AudioMeta {
   rms_db: number;
   spectrum: number[];
   sample_rate: number;
+}
+
+export interface WaterfallFrame {
+  type: 'waterfall';
+  center_hz: number;
+  span_hz: number;
+  bandwidth_hz: number;
+  min_db: number;
+  max_db: number;
+  bins: number[];
+}
+
+export interface GpsSatellite {
+  prn: number;
+  snr_ratio: number;
+  doppler_hz: number;
+  code_phase: number;
+  detected: boolean;
+}
+
+export interface GpsSnapshot {
+  running: boolean;
+  scanning: boolean;
+  timestamp: number;
+  center_hz: number;
+  detected_count: number;
+  noise_floor_std?: number;
+  bias_t_enabled: boolean;
+  fix_status: string;
+  note: string;
+  l1_spectrum: number[];
+  satellites: GpsSatellite[];
 }
