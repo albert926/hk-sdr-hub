@@ -52,14 +52,12 @@ export const MapStylePicker: React.FC<MapStylePickerProps> = ({
       <button
         type="button"
         onClick={() => setOpen((o) => !o)}
-        className={`h-8 px-2.5 rounded-[8px] border flex items-center gap-1.5 text-[12px] cursor-pointer transition-colors ${
-          open
-            ? 'bg-[#232325] text-[#ededed] border-[#38a3b8]/60'
-            : 'bg-[#141415]/92 hover:bg-[#19191b] text-[#ededed] border-[#ededed]/[0.1]'
+        className={`h-8 px-3 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] cursor-pointer transition-colors ${
+          open ? 'text-[var(--hk-text)] ring-1 ring-[var(--hk-accent)]' : 'text-[var(--hk-text)]'
         }`}
         title="Choose map mode and overlays"
       >
-        <Layers className="w-4 h-4 text-[#38a3b8] stroke-[1.5]" />
+        <Layers className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
         <span>{current.label}</span>
       </button>
 
@@ -67,7 +65,7 @@ export const MapStylePicker: React.FC<MapStylePickerProps> = ({
         <div
           role="dialog"
           aria-label="Map modes and overlays"
-          className="absolute bottom-10 left-0 w-[340px] p-4 rounded-[12px] bg-[#141415] border border-[#ededed]/[0.14] shadow-2xl z-[600] space-y-3"
+          className="absolute bottom-10 left-0 w-[340px] p-4 rounded-2xl hk-glass-panel z-[600] space-y-3 hk-modal-in"
         >
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-medium text-[#ededed]">Map modes</span>

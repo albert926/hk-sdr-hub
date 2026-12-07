@@ -10,6 +10,7 @@ import { HostConsoleView } from './components/HostConsoleView';
 import { RadioView } from './components/RadioView';
 import { RoleStarterModal, UserRole } from './components/RoleStarterModal';
 import { TopBar } from './components/TopBar';
+import { ThemeId, applyTheme, getSavedTheme } from './theme';
 import {
   AdsbSnapshot,
   AisSnapshot,
@@ -64,9 +65,14 @@ const EMPTY_AUDIO_META: AudioMeta = {
 };
 
 export const App: React.FC = () => {
+  const [theme, setTheme] = useState<ThemeId>(() => getSavedTheme());
   const [userRole, setUserRole] = useState<UserRole | null>(null);
   const [hostBaseUrl, setHostBaseUrl] = useState<string>('');
   const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps'>('adsb');
+
+  useEffect(() => {
+    applyTheme(theme);
+  }, [theme]);
   const [status, setStatus] = useState<HardwareStatus | null>(null);
   const [channels, setChannels] = useState<PresetChannel[]>([]);
   const [fmNetworks, setFmNetworks] = useState<FmNetwork[]>([]);
@@ -390,6 +396,8 @@ export const App: React.FC = () => {
       {userRole === null && (
         <RoleStarterModal
           status={status}
+          theme={theme}
+          onChangeTheme={setTheme}
           initialHostUrl={hostBaseUrl}
           onSelectRole={(role, customHostUrl) => {
             const normalized = setApiBaseUrl(customHostUrl || '');
@@ -416,6 +424,8 @@ export const App: React.FC = () => {
         viewMode={viewMode}
         busyMode={busyMode}
         userRole={userRole}
+        theme={theme}
+        onChangeTheme={setTheme}
         onSwitchRole={() => setUserRole(null)}
         gainDraft={gainDraft}
         onGainDraftChange={setGainDraft}
@@ -520,7 +530,7 @@ export const App: React.FC = () => {
       {userRole !== 'host' && (
         <nav
           aria-label="Mobile receiver navigation"
-          className="md:hidden shrink-0 min-h-14 pb-[env(safe-area-inset-bottom)] bg-[#141415] border-t border-[#ededed]/[0.08] grid grid-cols-4"
+          className="md:hidden shrink-0 min-h-14 pb-[env(safe-area-inset-bottom)] hk-glass-bar border-t grid grid-cols-4"
         >
           {mobileTabs.map(({ id, label, Icon }) => {
             const selected = viewMode === id;

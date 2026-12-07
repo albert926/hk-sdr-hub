@@ -98,7 +98,17 @@ export const AisView: React.FC<AisViewProps> = ({
   const [showSeamarks, setShowSeamarks] = useState(true);
   const [showTrails, setShowTrails] = useState(true);
   const [locateMenuOpen, setLocateMenuOpen] = useState(false);
+  const [desktopDrawerOpen, setDesktopDrawerOpen] = useState(true);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+
+  useEffect(() => {
+    const onThemeChange = (e: Event) => {
+      const nextTheme = (e as CustomEvent<string>).detail;
+      setMapStyleId(nextTheme === 'daylight' ? 'ofm_liberty' : 'ofm_dark');
+    };
+    window.addEventListener('hk-theme-change', onThemeChange);
+    return () => window.removeEventListener('hk-theme-change', onThemeChange);
+  }, []);
 
   const userLat = status?.user_lat ?? 22.3193;
   const userLon = status?.user_lon ?? 114.1694;
@@ -424,14 +434,23 @@ export const AisView: React.FC<AisViewProps> = ({
         </div>
       )}
 
-      <div className="p-3 border-b border-[#ededed]/[0.08] shrink-0">
+      <div className="px-3.5 py-2.5 border-b border-[var(--hk-border)] shrink-0 flex items-center gap-2">
         <input
           type="text"
           value={filterQuery}
           onChange={(e) => setFilterQuery(e.target.value)}
           placeholder="Filter vessel, MMSI, or destination"
-          className="w-full h-8 px-2.5 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08] text-[13px] text-[#ededed] placeholder-[#85858b] focus:outline-none focus:border-[#38a3b8]"
+          className="flex-1 min-w-0 h-8 px-3 rounded-xl bg-[var(--hk-surface)] border border-[var(--hk-border)] text-[13px] text-[var(--hk-text)] placeholder-[var(--hk-text-muted)] focus:outline-none focus:border-[var(--hk-accent)]"
         />
+        <button
+          type="button"
+          onClick={() => setDesktopDrawerOpen(false)}
+          className="hidden md:flex w-8 h-8 rounded-xl bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] items-center justify-center text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] cursor-pointer shrink-0"
+          title="Collapse vessels drawer"
+          aria-label="Collapse vessels drawer"
+        >
+          <X className="w-4 h-4 stroke-[1.5]" />
+        </button>
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-[#ededed]/[0.06]">
@@ -495,31 +514,31 @@ export const AisView: React.FC<AisViewProps> = ({
       >
         <div ref={mapElRef} className="w-full h-full" />
 
-        <div className="absolute top-3 left-14 z-[500] flex items-center gap-2 md:gap-3 px-3 py-1.5 rounded-[8px] bg-[#141415]/92 border border-[#ededed]/[0.1] max-w-[calc(100%-70px)]">
+        <div className="absolute top-3 left-14 z-[500] flex items-center gap-2 md:gap-3 px-3.5 py-1.5 rounded-full hk-glass-pill max-w-[calc(100%-70px)]">
           <div className="flex items-center gap-2 shrink-0">
             <span
               className={`w-2 h-2 rounded-full ${isRunning ? 'bg-[#4cc38a]' : 'bg-[#85858b]'}`}
             />
-            <span className="text-[12px] font-medium text-[#ededed]">
+            <span className="text-[12px] font-medium text-[var(--hk-text)]">
               {isRunning ? 'AIS 87B/88B' : 'Standby'}
             </span>
           </div>
-          <span className="text-[12px] font-mono-num text-[#a1a1a6] border-l border-[#ededed]/[0.08] pl-2 truncate">
+          <span className="text-[12px] font-mono-num text-[var(--hk-text-secondary)] border-l border-[var(--hk-border)] pl-2.5 truncate">
             {snapshot.vessel_count} vessels ({snapshot.with_pos_count} plotted)
           </span>
-          <span className="hidden sm:inline text-[12px] font-mono-num text-[#85858b] border-l border-[#ededed]/[0.08] pl-2 shrink-0">
+          <span className="hidden sm:inline text-[12px] font-mono-num text-[var(--hk-text-muted)] border-l border-[var(--hk-border)] pl-2.5 shrink-0">
             {snapshot.messages} bursts
           </span>
         </div>
 
-        {/* Bottom-left map actions */}
+        {/* Bottom-left floating map actions */}
         <div className="absolute bottom-4 left-3 z-[500] flex flex-wrap items-center gap-2">
           <button
             type="button"
             onClick={() => mapRef.current?.setView(HARBOUR_CENTER, 12)}
-            className="h-8 px-2.5 rounded-[8px] bg-[#141415]/92 hover:bg-[#19191b] border border-[#ededed]/[0.1] flex items-center gap-1.5 text-[12px] text-[#ededed] cursor-pointer"
+            className="h-8 px-3 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] text-[var(--hk-text)] cursor-pointer hover:opacity-95"
           >
-            <Crosshair className="w-4 h-4 text-[#a1a1a6] stroke-[1.5]" />
+            <Crosshair className="w-3.5 h-3.5 text-[var(--hk-text-secondary)] stroke-[1.6]" />
             <span>Harbour</span>
           </button>
 
@@ -537,26 +556,26 @@ export const AisView: React.FC<AisViewProps> = ({
               type="button"
               onClick={() => setLocateMenuOpen((o) => !o)}
               disabled={gpsBusy}
-              className="h-8 px-2.5 rounded-[8px] bg-[#141415]/92 hover:bg-[#19191b] border border-[#ededed]/[0.1] flex items-center gap-1.5 text-[12px] text-[#ededed] cursor-pointer"
+              className="h-8 px-3 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] text-[var(--hk-text)] cursor-pointer hover:opacity-95"
             >
-              <LocateFixed className="w-4 h-4 text-[#38a3b8] stroke-[1.5]" />
+              <LocateFixed className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
               <span>{gpsBusy ? 'Scanning GPS...' : 'Locate me'}</span>
             </button>
 
             {locateMenuOpen && (
-              <div className="absolute bottom-10 left-0 w-64 p-2 rounded-[10px] bg-[#19191b] border border-[#ededed]/[0.14] shadow-xl space-y-1 z-50">
+              <div className="absolute bottom-10 left-0 w-64 p-2 rounded-2xl hk-glass-panel space-y-1 z-50">
                 <button
                   type="button"
                   onClick={() => {
                     setLocateMenuOpen(false);
                     onLocateDevice();
                   }}
-                  className="w-full px-3 py-2 rounded-[8px] text-left text-[12px] text-[#ededed] hover:bg-[#232325] flex items-center gap-2 cursor-pointer"
+                  className="w-full px-3 py-2 rounded-xl text-left text-[12px] text-[var(--hk-text)] hover:bg-[var(--hk-surface-raised)] flex items-center gap-2 cursor-pointer"
                 >
                   <LocateFixed className="w-4 h-4 text-[#4cc38a] stroke-[1.5]" />
                   <div>
                     <div className="font-medium">Use device / phone GPS</div>
-                    <div className="text-[11px] text-[#85858b]">Instant, keeps AIS running</div>
+                    <div className="text-[11px] text-[var(--hk-text-muted)]">Instant, keeps AIS running</div>
                   </div>
                 </button>
                 <button
@@ -565,12 +584,12 @@ export const AisView: React.FC<AisViewProps> = ({
                     setLocateMenuOpen(false);
                     onLocateV4lGps();
                   }}
-                  className="w-full px-3 py-2 rounded-[8px] text-left text-[12px] text-[#ededed] hover:bg-[#232325] flex items-center gap-2 cursor-pointer"
+                  className="w-full px-3 py-2 rounded-xl text-left text-[12px] text-[var(--hk-text)] hover:bg-[var(--hk-surface-raised)] flex items-center gap-2 cursor-pointer"
                 >
-                  <Satellite className="w-4 h-4 text-[#38a3b8] stroke-[1.5]" />
+                  <Satellite className="w-4 h-4 text-[var(--hk-accent)] stroke-[1.5]" />
                   <div>
                     <div className="font-medium">Pause AIS & scan V4L L1</div>
-                    <div className="text-[11px] text-[#85858b]">Scans 1575.42 MHz, then resumes</div>
+                    <div className="text-[11px] text-[var(--hk-text-muted)]">Scans 1575.42 MHz, then resumes</div>
                   </div>
                 </button>
               </div>
@@ -578,36 +597,48 @@ export const AisView: React.FC<AisViewProps> = ({
           </div>
         </div>
 
+        {/* Desktop collapsed reopen pill */}
+        {!desktopDrawerOpen && (
+          <button
+            type="button"
+            onClick={() => setDesktopDrawerOpen(true)}
+            className="hidden md:flex absolute top-3 right-3 z-[500] h-8 px-3.5 rounded-full hk-glass-pill items-center gap-1.5 text-[12px] font-medium text-[var(--hk-text)] cursor-pointer"
+          >
+            <List className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
+            <span>Vessels ({snapshot.vessel_count})</span>
+          </button>
+        )}
+
         <button
           type="button"
           onClick={() => setMobileDrawerOpen(true)}
-          className="md:hidden absolute bottom-4 right-3 z-[500] h-8 px-3 rounded-[8px] bg-[#141415]/92 border border-[#ededed]/[0.12] flex items-center gap-1.5 text-[12px] text-[#ededed] cursor-pointer"
+          className="md:hidden absolute bottom-4 right-3 z-[500] h-8 px-3.5 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] text-[var(--hk-text)] cursor-pointer"
         >
-          <List className="w-4 h-4 text-[#38a3b8] stroke-[1.5]" />
+          <List className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
           <span>Vessels ({snapshot.vessel_count})</span>
         </button>
 
         {(gpsNotice || mapFallbackNotice) && (
-          <div className="absolute top-14 left-14 z-[500] max-w-sm px-3 py-2 rounded-[8px] bg-[#19191b] border border-[#38a3b8]/40 text-[12px] text-[#ededed]">
+          <div className="absolute top-14 left-14 z-[500] max-w-sm px-3.5 py-2 rounded-xl hk-glass-panel text-[12px] text-[var(--hk-text)]">
             {gpsNotice || mapFallbackNotice}
           </div>
         )}
 
         {!isRunning && (
-          <div className="absolute inset-0 z-[450] bg-[#0f0f10]/55 flex items-center justify-center p-6 pointer-events-none">
-            <div className="pointer-events-auto max-w-sm p-5 rounded-[12px] bg-[#141415] border border-[#ededed]/[0.12] space-y-3">
-              <div className="flex items-center gap-2 text-[14px] font-medium text-[#ededed]">
-                <Ship className="w-4 h-4 text-[#38a3b8] stroke-[1.5]" />
+          <div className="absolute inset-0 z-[450] bg-[#0f0f10]/35 flex items-center justify-center p-6 pointer-events-none">
+            <div className="pointer-events-auto max-w-sm p-5 rounded-2xl hk-glass-panel space-y-3">
+              <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--hk-text)]">
+                <Ship className="w-4 h-4 text-[var(--hk-accent)] stroke-[1.5]" />
                 <span>Start Victoria Harbour AIS</span>
               </div>
-              <p className="text-[13px] leading-[19px] text-[#a1a1a6]">
+              <p className="text-[13px] leading-[19px] text-[var(--hk-text-secondary)]">
                 Set both telescopic dipole legs to 44–46 cm vertically. AIS-catcher decodes
                 161.975 MHz and 162.025 MHz simultaneously in one 2.4 MS/s slice.
               </p>
               <button
                 type="button"
                 onClick={onStartAis}
-                className="h-9 px-4 rounded-[8px] text-[13px] font-medium bg-[#ededed] hover:bg-white text-[#0f0f10] cursor-pointer"
+                className="h-9 px-4 rounded-xl text-[13px] font-semibold bg-[var(--hk-accent)] text-[var(--hk-accent-fg)] cursor-pointer"
               >
                 Start AIS receiver
               </button>
@@ -616,10 +647,12 @@ export const AisView: React.FC<AisViewProps> = ({
         )}
       </div>
 
-      {/* Desktop right sidebar */}
-      <aside className="hidden md:flex w-[340px] shrink-0 bg-[#141415] border-l border-[#ededed]/[0.08] flex-col min-h-0">
-        {sidebarContent}
-      </aside>
+      {/* Desktop floating glass drawer */}
+      {desktopDrawerOpen && (
+        <aside className="hidden md:flex absolute top-3 right-3 bottom-3 w-[340px] z-[500] rounded-2xl hk-glass-panel flex-col min-h-0 overflow-hidden hk-modal-in">
+          {sidebarContent}
+        </aside>
+      )}
 
       {/* Mobile slide-over drawer */}
       {mobileDrawerOpen && (

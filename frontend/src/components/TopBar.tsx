@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Layers,
   Leaf,
+  Palette,
   Plane,
   Power,
   Radio,
@@ -14,6 +15,7 @@ import {
   Users,
   Zap,
 } from 'lucide-react';
+import { THEMES, ThemeId } from '../theme';
 import { AppMode, HardwareStatus } from '../types';
 import { UserRole } from './RoleStarterModal';
 
@@ -22,6 +24,8 @@ interface TopBarProps {
   viewMode: 'adsb' | 'ais' | 'radio' | 'gps';
   busyMode: AppMode | null;
   userRole: UserRole | null;
+  theme: ThemeId;
+  onChangeTheme: (t: ThemeId) => void;
   onSwitchRole: () => void;
   gainDraft: number;
   onGainDraftChange: (v: number) => void;
@@ -38,6 +42,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   viewMode,
   busyMode,
   userRole,
+  theme,
+  onChangeTheme,
   onSwitchRole,
   gainDraft,
   onGainDraftChange,
@@ -48,21 +54,23 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleEcoMode,
   onRetry,
 }) => {
-  const [biasPopoverOpen, setBiasPopoverOpen] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [confirmingBias, setConfirmingBias] = useState(false);
   const [biasSaving, setBiasSaving] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
       if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
-        setBiasPopoverOpen(false);
+        setControlsOpen(false);
+        setConfirmingBias(false);
       }
     };
-    if (biasPopoverOpen) {
+    if (controlsOpen) {
       document.addEventListener('mousedown', onDocClick);
     }
     return () => document.removeEventListener('mousedown', onDocClick);
-  }, [biasPopoverOpen]);
+  }, [controlsOpen]);
 
   const activeMode = status?.mode ?? 'idle';
   const dongleConnected = status?.dongle_connected ?? false;
@@ -71,23 +79,23 @@ export const TopBar: React.FC<TopBarProps> = ({
   const conflict = status?.usb_conflict ?? null;
 
   let statusDotColor = 'bg-[#85858b]';
-  let statusText = 'Checking V4L';
+  let statusText = 'Checking';
   if (status) {
     if (!dongleConnected) {
       statusDotColor = 'bg-[#e5484d]';
-      statusText = 'V4L disconnected';
+      statusText = 'No V4L';
     } else if (conflict === 'sdrpp_busy' || conflict === 'usb_busy') {
       statusDotColor = 'bg-[#d99b26]';
-      statusText = status.sdrpp_running ? 'Held by SDR++' : 'USB busy';
+      statusText = status.sdrpp_running ? 'SDR++ active' : 'USB busy';
     } else if (status.released_for_sdrpp) {
       statusDotColor = 'bg-[#85858b]';
       statusText = 'Released';
     } else if (activeMode !== 'idle') {
       statusDotColor = 'bg-[#4cc38a]';
-      statusText = 'V4L active';
+      statusText = 'Live';
     } else {
       statusDotColor = 'bg-[#4cc38a]';
-      statusText = 'V4L ready';
+      statusText = 'Ready';
     }
   }
 
@@ -100,55 +108,48 @@ export const TopBar: React.FC<TopBarProps> = ({
   const modeButtons: {
     id: 'adsb' | 'ais' | 'radio' | 'gps';
     label: string;
-    shortLabel: string;
-    shortcut: string;
     Icon: React.FC<{ className?: string }>;
   }[] = [
-    { id: 'adsb', label: 'ADS-B 1090', shortLabel: 'ADS-B', shortcut: '1', Icon: Plane },
-    { id: 'ais', label: 'Marine AIS 162', shortLabel: 'AIS', shortcut: '2', Icon: Ship },
-    { id: 'radio', label: 'Radio & ATC', shortLabel: 'Radio', shortcut: '3', Icon: Radio },
-    { id: 'gps', label: 'GPS 1575', shortLabel: 'GPS', shortcut: '4', Icon: Satellite },
+    { id: 'adsb', label: 'ADS-B', Icon: Plane },
+    { id: 'ais', label: 'Marine AIS', Icon: Ship },
+    { id: 'radio', label: 'Radio', Icon: Radio },
+    { id: 'gps', label: 'GPS', Icon: Satellite },
   ];
 
   const handleConfirmBias = async (next: boolean) => {
     setBiasSaving(true);
     try {
       await onToggleBiasT(next);
-      setBiasPopoverOpen(false);
+      setConfirmingBias(false);
     } finally {
       setBiasSaving(false);
     }
   };
 
   return (
-    <header className="shrink-0 bg-[#141415] border-b border-[#ededed]/[0.08] z-30">
-      <div className="h-14 px-3 md:px-4 flex items-center justify-between gap-3">
-        {/* Left: Brand + Desktop Mode Switcher */}
-        <div className="flex items-center gap-3 min-w-0">
+    <header className="shrink-0 hk-glass-bar border-b z-30">
+      <div className="h-14 px-3 md:px-5 flex items-center justify-between gap-3">
+        {/* Left: Brand + Role switcher */}
+        <div className="flex items-center gap-2.5 min-w-0">
           <div className="flex items-center gap-2 shrink-0">
-            <svg
-              width="20"
-              height="20"
-              viewBox="0 0 20 20"
-              fill="none"
-              aria-hidden="true"
-              className="text-[#ededed]"
-            >
-              <circle cx="10" cy="13" r="1.75" fill="currentColor" />
-              <path
-                d="M6.2 10.6a5.4 5.4 0 0 1 7.6 0M3.6 8a9 9 0 0 1 12.8 0"
-                stroke="currentColor"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-              <path
-                d="M10 14.75V18"
-                stroke="#38a3b8"
-                strokeWidth="1.5"
-                strokeLinecap="round"
-              />
-            </svg>
-            <span className="text-[15px] font-medium tracking-tight text-[#ededed] whitespace-nowrap">
+            <div className="w-7 h-7 rounded-lg bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] flex items-center justify-center">
+              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                <circle cx="10" cy="13" r="1.8" fill="var(--hk-text)" />
+                <path
+                  d="M6.2 10.6a5.4 5.4 0 0 1 7.6 0M3.6 8a9 9 0 0 1 12.8 0"
+                  stroke="var(--hk-text)"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                />
+                <path
+                  d="M10 14.75V18"
+                  stroke="var(--hk-accent)"
+                  strokeWidth="1.7"
+                  strokeLinecap="round"
+                />
+              </svg>
+            </div>
+            <span className="text-[14px] font-semibold tracking-tight text-[var(--hk-text)] whitespace-nowrap">
               HK SDR Hub
             </span>
           </div>
@@ -158,20 +159,14 @@ export const TopBar: React.FC<TopBarProps> = ({
               type="button"
               onClick={onSwitchRole}
               title="Switch between Hoster, Client, and Host + Client"
-              className={`h-7 px-2 rounded-[7px] flex items-center gap-1.5 text-[11px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
-                userRole === 'client'
-                  ? 'bg-[#4cc38a]/12 text-[#4cc38a] border-[#4cc38a]/35 hover:bg-[#4cc38a]/20'
-                  : userRole === 'both'
-                    ? 'bg-[#a78bfa]/12 text-[#a78bfa] border-[#a78bfa]/35 hover:bg-[#a78bfa]/20'
-                    : 'bg-[#38a3b8]/12 text-[#38a3b8] border-[#38a3b8]/35 hover:bg-[#38a3b8]/20'
-              }`}
+              className="h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[11px] font-medium bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] border border-[var(--hk-border)] transition-colors cursor-pointer whitespace-nowrap"
             >
               {userRole === 'client' ? (
-                <Smartphone className="w-3.5 h-3.5 stroke-[1.6]" />
+                <Smartphone className="w-3.5 h-3.5 text-[#4cc38a] stroke-[1.6]" />
               ) : userRole === 'both' ? (
-                <Layers className="w-3.5 h-3.5 stroke-[1.6]" />
+                <Layers className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
               ) : (
-                <Server className="w-3.5 h-3.5 stroke-[1.6]" />
+                <Server className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
               )}
               <span>
                 {userRole === 'client'
@@ -182,212 +177,257 @@ export const TopBar: React.FC<TopBarProps> = ({
               </span>
             </button>
           )}
-
-          <div className="h-5 w-px bg-[#ededed]/[0.08] shrink-0 hidden md:block" />
-
-          <nav
-            aria-label="Receiver modes"
-            className="hidden md:flex items-center gap-1 p-1 rounded-[10px] bg-[#0f0f10] border border-[#ededed]/[0.08]"
-          >
-            {modeButtons.map(({ id, label, shortcut, Icon }) => {
-              const isSelected = viewMode === id;
-              const isHardwareRunning = activeMode === id;
-              const isLoading = busyMode === id;
-              return (
-                <button
-                  key={id}
-                  type="button"
-                  onClick={() => onSelectMode(id)}
-                  disabled={busyMode !== null}
-                  className={`h-8 px-2.5 lg:px-3 rounded-[8px] flex items-center gap-2 text-[13px] font-medium transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
-                    isSelected
-                      ? 'bg-[#232325] text-[#ededed] border border-[#ededed]/[0.12]'
-                      : 'text-[#a1a1a6] hover:text-[#ededed] hover:bg-[#19191b] border border-transparent'
-                  } ${isLoading ? 'opacity-65' : ''}`}
-                >
-                  <Icon
-                    className={`w-4 h-4 stroke-[1.5] ${
-                      isHardwareRunning
-                        ? 'text-[#4cc38a]'
-                        : isSelected
-                          ? 'text-[#38a3b8]'
-                          : 'text-[#85858b]'
-                    }`}
-                  />
-                  <span>{isLoading ? 'Switching...' : label}</span>
-                  <kbd className="hidden 2xl:inline-flex items-center justify-center min-w-[20px] h-5 px-1 text-[11px] font-mono-num text-[#85858b] bg-[#141415] border border-[#ededed]/[0.08] rounded-[4px]">
-                    {shortcut}
-                  </kbd>
-                </button>
-              );
-            })}
-          </nav>
         </div>
 
-        {/* Right: Hardware telemetry & controls */}
+        {/* Center: Clean segmented mode switcher */}
+        <nav
+          aria-label="Receiver modes"
+          className="hidden md:flex items-center gap-1 p-1 rounded-full bg-[var(--hk-surface)] border border-[var(--hk-border)]"
+        >
+          {modeButtons.map(({ id, label, Icon }) => {
+            const isSelected = viewMode === id;
+            const isHardwareRunning = activeMode === id;
+            const isLoading = busyMode === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => onSelectMode(id)}
+                disabled={busyMode !== null}
+                className={`h-7 px-3 rounded-full flex items-center gap-1.5 text-[12px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap ${
+                  isSelected
+                    ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border-strong)] shadow-xs'
+                    : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] border border-transparent'
+                } ${isLoading ? 'opacity-60' : ''}`}
+              >
+                <Icon
+                  className={`w-3.5 h-3.5 stroke-[1.6] ${
+                    isHardwareRunning
+                      ? 'text-[var(--hk-live)]'
+                      : isSelected
+                        ? 'text-[var(--hk-accent)]'
+                        : 'text-[var(--hk-text-muted)]'
+                  }`}
+                />
+                <span>{isLoading ? 'Switching...' : label}</span>
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Right: Compact status pill + Unified Controls & Theme popover */}
         <div className="flex items-center gap-2 shrink-0">
-          {/* V4L Live status */}
           <div
-            className="flex items-center gap-2 px-2.5 h-8 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08]"
-            title={status?.dongle_name || 'RTL-SDR Blog V4L'}
+            className="flex items-center gap-2 px-3 h-8 rounded-full bg-[var(--hk-surface)] border border-[var(--hk-border)] text-[12px]"
+            title={`${status?.dongle_name || 'RTL-SDR Blog V4L'} · ${sampleRateLabel}`}
           >
             <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotColor}`} />
-            <span className="text-[12px] text-[#ededed] whitespace-nowrap">{statusText}</span>
-            <span className="hidden lg:inline text-[12px] text-[#85858b] font-mono-num border-l border-[#ededed]/[0.08] pl-2">
-              {sampleRateLabel}
+            <span className="font-medium text-[var(--hk-text)] whitespace-nowrap">{statusText}</span>
+            <span className="hidden sm:inline text-[var(--hk-text-muted)] font-mono-num border-l border-[var(--hk-border)] pl-2">
+              {gainDraft.toFixed(0)} dB
             </span>
-            {typeof status?.connected_clients === 'number' && (
+            {typeof status?.connected_clients === 'number' && status.connected_clients > 0 && (
               <span
-                className="hidden xl:inline-flex items-center gap-1 text-[12px] text-[#a1a1a6] font-mono-num border-l border-[#ededed]/[0.08] pl-2"
-                title="Connected WebSocket viewers/controllers"
+                className="hidden lg:inline-flex items-center gap-1 text-[var(--hk-text-muted)] font-mono-num border-l border-[var(--hk-border)] pl-2"
+                title="Connected clients"
               >
-                <Users className="w-3.5 h-3.5 text-[#85858b]" />
+                <Users className="w-3.5 h-3.5" />
                 {status.connected_clients}
               </span>
             )}
           </div>
 
-          {/* Gain slider (desktop/tablet) */}
-          <div className="hidden sm:flex items-center gap-2 px-2.5 h-8 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08]">
-            <SlidersHorizontal className="w-4 h-4 text-[#85858b] stroke-[1.5] shrink-0" />
-            <label htmlFor="topbar-gain" className="hidden lg:inline text-[12px] text-[#a1a1a6]">
-              Gain
-            </label>
-            <input
-              id="topbar-gain"
-              type="range"
-              min={0}
-              max={49.6}
-              step={0.5}
-              value={gainDraft}
-              onChange={(e) => onGainDraftChange(parseFloat(e.target.value))}
-              onMouseUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
-              onTouchEnd={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
-              onKeyUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
-              className="hk-slider w-16 lg:w-20"
-              aria-label="RF tuner gain in dB"
-            />
-            <span className="text-[12px] font-mono-num text-[#ededed] w-13 text-right">
-              {gainDraft.toFixed(1)} dB
-            </span>
-          </div>
-
-          {/* Eco / Pi Zero 2 W battery mode toggle */}
-          <button
-            type="button"
-            onClick={() => void onToggleEcoMode(!ecoMode)}
-            className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
-              ecoMode
-                ? 'bg-[#4cc38a]/15 text-[#4cc38a] border-[#4cc38a]/35'
-                : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
-            }`}
-            title="Eco mode: 256 kS/s waterfall & 24 kHz audio for Pi Zero 2 W / battery"
-          >
-            <Leaf className="w-4 h-4 stroke-[1.5]" />
-            <span className="hidden sm:inline">{ecoMode ? 'Eco on' : 'Eco'}</span>
-          </button>
-
-          {/* Bias-T guarded toggle */}
           <div className="relative" ref={popoverRef}>
             <button
               type="button"
-              onClick={() => setBiasPopoverOpen((o) => !o)}
-              className={`h-8 px-2.5 rounded-[8px] flex items-center gap-1.5 text-[12px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8] ${
-                biasT
-                  ? 'bg-[#d99b26]/15 text-[#d99b26] border-[#d99b26]/40'
-                  : 'bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] border-[#ededed]/[0.08]'
+              onClick={() => {
+                setControlsOpen((o) => !o);
+                setConfirmingBias(false);
+              }}
+              className={`h-8 px-3 rounded-full flex items-center gap-1.5 text-[12px] font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+                controlsOpen || biasT || ecoMode
+                  ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border-[var(--hk-border-strong)]'
+                  : 'bg-[var(--hk-surface)] text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] border-[var(--hk-border)]'
               }`}
-              title="Bias-T DC power (off by default)"
+              aria-expanded={controlsOpen}
+              aria-label="Open hardware controls and theme settings"
             >
-              <Zap className="w-4 h-4 stroke-[1.5]" />
-              <span className="hidden lg:inline">{biasT ? 'Bias-T on' : 'Bias-T off'}</span>
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
+              <span className="hidden sm:inline">Controls</span>
             </button>
 
-            {biasPopoverOpen && (
+            {controlsOpen && (
               <div
                 role="dialog"
-                aria-label="Bias-T power control"
-                className="absolute right-0 mt-2 w-80 p-4 rounded-[12px] bg-[#19191b] border border-[#ededed]/[0.14] shadow-xl z-50"
+                aria-label="Controls and Theme"
+                className="absolute right-0 mt-2.5 w-80 p-4 rounded-2xl hk-glass-panel z-50 space-y-4 hk-modal-in"
               >
-                <div className="flex items-start gap-3">
-                  <AlertTriangle className="w-4 h-4 text-[#d99b26] stroke-[1.5] shrink-0 mt-0.5" />
-                  <div className="space-y-2">
-                    <p className="text-[13px] font-medium text-[#ededed]">
-                      Bias-T DC power (+4.5 V)
-                    </p>
-                    <p className="text-[12px] leading-[18px] text-[#a1a1a6]">
-                      Keep Bias-T off for the stock telescopic dipole. Only enable Bias-T when a
-                      powered LNA or active GPS patch antenna is connected.
-                    </p>
-                    <div className="pt-1 flex items-center justify-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setBiasPopoverOpen(false)}
-                        className="h-8 px-3 rounded-[8px] text-[12px] text-[#a1a1a6] hover:text-[#ededed] bg-[#232325] border border-[#ededed]/[0.08] cursor-pointer"
+                {/* Theme Switcher */}
+                <div className="space-y-2">
+                  <div className="flex items-center gap-1.5 text-[12px] font-medium text-[var(--hk-text-secondary)]">
+                    <Palette className="w-3.5 h-3.5 text-[var(--hk-accent)]" />
+                    <span>Interface theme</span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {THEMES.map((t) => {
+                      const active = theme === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          onClick={() => onChangeTheme(t.id)}
+                          className={`h-8 px-2 rounded-lg text-[11px] font-medium border transition-all cursor-pointer truncate ${
+                            active
+                              ? 'bg-[var(--hk-accent)] text-[var(--hk-accent-fg)] border-transparent'
+                              : 'bg-[var(--hk-surface)] text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] border-[var(--hk-border)]'
+                          }`}
+                          title={t.description}
+                        >
+                          {t.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* RF Gain Slider */}
+                <div className="space-y-2 pt-3 border-t border-[var(--hk-border)]">
+                  <div className="flex items-center justify-between text-[12px]">
+                    <label htmlFor="controls-gain" className="font-medium text-[var(--hk-text-secondary)]">
+                      RF Tuner Gain
+                    </label>
+                    <span className="font-mono-num font-semibold text-[var(--hk-text)]">
+                      {gainDraft.toFixed(1)} dB
+                    </span>
+                  </div>
+                  <input
+                    id="controls-gain"
+                    type="range"
+                    min={0}
+                    max={49.6}
+                    step={0.5}
+                    value={gainDraft}
+                    onChange={(e) => onGainDraftChange(parseFloat(e.target.value))}
+                    onMouseUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
+                    onTouchEnd={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
+                    onKeyUp={(e) => onGainCommit(parseFloat((e.target as HTMLInputElement).value))}
+                    className="hk-slider w-full"
+                  />
+                  <div className="flex items-center justify-between text-[11px] font-mono-num text-[var(--hk-text-muted)]">
+                    <span>{sampleRateLabel}</span>
+                    <span>Direct sampling OFF</span>
+                  </div>
+                </div>
+
+                {/* Eco + Bias-T switches */}
+                <div className="space-y-2 pt-3 border-t border-[var(--hk-border)]">
+                  <button
+                    type="button"
+                    onClick={() => void onToggleEcoMode(!ecoMode)}
+                    className="w-full px-3 py-2 rounded-xl bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] flex items-center justify-between text-[12px] cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 font-medium text-[var(--hk-text)]">
+                      <Leaf className={`w-4 h-4 ${ecoMode ? 'text-[var(--hk-live)]' : 'text-[var(--hk-text-muted)]'}`} />
+                      Eco battery mode
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                        ecoMode
+                          ? 'bg-[#4cc38a]/20 text-[var(--hk-live)]'
+                          : 'text-[var(--hk-text-muted)]'
+                      }`}
+                    >
+                      {ecoMode ? 'ON' : 'OFF'}
+                    </span>
+                  </button>
+
+                  {!confirmingBias ? (
+                    <button
+                      type="button"
+                      onClick={() => (biasT ? void handleConfirmBias(false) : setConfirmingBias(true))}
+                      disabled={biasSaving}
+                      className="w-full px-3 py-2 rounded-xl bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] flex items-center justify-between text-[12px] cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 font-medium text-[var(--hk-text)]">
+                        <Zap className={`w-4 h-4 ${biasT ? 'text-[var(--hk-warn)]' : 'text-[var(--hk-text-muted)]'}`} />
+                        Bias-T (+4.5 V)
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full text-[11px] font-medium ${
+                          biasT
+                            ? 'bg-[#d99b26]/20 text-[var(--hk-warn)]'
+                            : 'text-[var(--hk-text-muted)]'
+                        }`}
                       >
-                        Cancel
-                      </button>
-                      {biasT ? (
+                        {biasT ? 'ON (Click to turn off)' : 'OFF'}
+                      </span>
+                    </button>
+                  ) : (
+                    <div className="p-3 rounded-xl bg-[#d99b26]/12 border border-[#d99b26]/35 space-y-2">
+                      <p className="text-[11px] leading-[16px] text-[var(--hk-text)]">
+                        Keep Bias-T off for the stock dipole. Only enable for a powered LNA or active GPS antenna.
+                      </p>
+                      <div className="flex justify-end gap-2">
                         <button
                           type="button"
-                          disabled={biasSaving}
-                          onClick={() => void handleConfirmBias(false)}
-                          className="h-8 px-3 rounded-[8px] text-[12px] font-medium text-[#0f0f10] bg-[#ededed] hover:bg-white cursor-pointer"
+                          onClick={() => setConfirmingBias(false)}
+                          className="h-7 px-2.5 rounded-lg text-[11px] text-[var(--hk-text-secondary)] bg-[var(--hk-surface)] border border-[var(--hk-border)] cursor-pointer"
                         >
-                          Turn Bias-T off
+                          Cancel
                         </button>
-                      ) : (
                         <button
                           type="button"
                           disabled={biasSaving}
                           onClick={() => void handleConfirmBias(true)}
-                          className="h-8 px-3 rounded-[8px] text-[12px] font-medium text-[#0f0f10] bg-[#d99b26] hover:bg-[#e5a934] cursor-pointer"
+                          className="h-7 px-2.5 rounded-lg text-[11px] font-semibold bg-[#d99b26] text-[#0f0f10] cursor-pointer"
                         >
-                          Enable for powered LNA
+                          Enable Bias-T
                         </button>
-                      )}
+                      </div>
                     </div>
-                  </div>
+                  )}
                 </div>
+
+                {/* Release Dongle */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setControlsOpen(false);
+                    onReleaseDongle();
+                  }}
+                  className="w-full h-9 px-3 rounded-xl flex items-center justify-center gap-2 text-[12px] font-medium bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border)] transition-colors cursor-pointer"
+                >
+                  <Power className="w-3.5 h-3.5 text-[var(--hk-text-muted)]" />
+                  <span>Release Dongle for SDR++</span>
+                </button>
               </div>
             )}
           </div>
-
-          {/* Release for SDR++ */}
-          <button
-            type="button"
-            onClick={onReleaseDongle}
-            className="h-8 px-2.5 lg:px-3 rounded-[8px] flex items-center gap-2 text-[12px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#ededed] border border-[#ededed]/[0.1] transition-colors duration-150 cursor-pointer whitespace-nowrap focus-visible:outline-2 focus-visible:outline-[#38a3b8]"
-            title="Stop active decoder and release USB interface for SDR++"
-          >
-            <Power className="w-4 h-4 text-[#85858b] stroke-[1.5]" />
-            <span className="hidden md:inline">Release for SDR++</span>
-          </button>
         </div>
       </div>
 
       {/* Inline conflict / status recovery strip */}
       {(conflict || status?.released_for_sdrpp) && (
         <div
-          className={`px-4 py-2 border-t flex items-center justify-between gap-4 text-[13px] ${
+          className={`px-4 py-2 border-t border-[var(--hk-border)] flex items-center justify-between gap-4 text-[12px] ${
             conflict === 'device_missing'
-              ? 'bg-[#e5484d]/10 border-[#e5484d]/25 text-[#ededed]'
+              ? 'bg-[#e5484d]/10 text-[var(--hk-text)]'
               : conflict
-                ? 'bg-[#d99b26]/10 border-[#d99b26]/25 text-[#ededed]'
-                : 'bg-[#19191b] border-[#ededed]/[0.08] text-[#a1a1a6]'
+                ? 'bg-[#d99b26]/10 text-[var(--hk-text)]'
+                : 'bg-[var(--hk-surface)] text-[var(--hk-text-secondary)]'
           }`}
         >
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle
               className={`w-4 h-4 shrink-0 stroke-[1.5] ${
                 conflict === 'device_missing'
-                  ? 'text-[#e5484d]'
+                  ? 'text-[var(--hk-danger)]'
                   : conflict
-                    ? 'text-[#d99b26]'
-                    : 'text-[#85858b]'
+                    ? 'text-[var(--hk-warn)]'
+                    : 'text-[var(--hk-text-muted)]'
               }`}
             />
-            <span className="leading-[18px] truncate">
+            <span className="truncate">
               {conflict === 'sdrpp_busy' &&
                 'SDR++.app holds the V4L USB interface — stop playback or quit SDR++ before starting a mode'}
               {conflict === 'usb_busy' &&
@@ -398,14 +438,14 @@ export const TopBar: React.FC<TopBarProps> = ({
                 (status?.last_error || 'Decoder stopped unexpectedly — check antenna and gain, then retry')}
               {!conflict &&
                 status?.released_for_sdrpp &&
-                'Dongle released for SDR++ — open SDR++ now, or select a mode above to reclaim it'}
+                'Dongle released for SDR++ — select any mode above to reclaim it'}
             </span>
           </div>
           {conflict && (
             <button
               type="button"
               onClick={onRetry}
-              className="h-7 px-3 rounded-[6px] text-[12px] font-medium bg-[#232325] hover:bg-[#2c2c2f] text-[#ededed] border border-[#ededed]/[0.12] shrink-0 cursor-pointer"
+              className="h-7 px-3 rounded-lg text-[12px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border)] shrink-0 cursor-pointer"
             >
               Retry
             </button>
