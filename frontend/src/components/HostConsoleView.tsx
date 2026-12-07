@@ -38,16 +38,28 @@ export const HostConsoleView: React.FC<HostConsoleViewProps> = ({
   coachNode,
 }) => {
   const [copied, setCopied] = useState(false);
+  const [copiedCmd, setCopiedCmd] = useState(false);
 
   const shareUrl =
     hostBaseUrl ||
     (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:8080');
+  const relayCmd = `./start.sh --relay ${shareUrl}`;
 
   const handleCopy = async () => {
     try {
       await navigator.clipboard.writeText(shareUrl);
       setCopied(true);
       window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      // ignore clipboard errors
+    }
+  };
+
+  const handleCopyCmd = async () => {
+    try {
+      await navigator.clipboard.writeText(relayCmd);
+      setCopiedCmd(true);
+      window.setTimeout(() => setCopiedCmd(false), 2000);
     } catch {
       // ignore clipboard errors
     }
@@ -150,13 +162,46 @@ export const HostConsoleView: React.FC<HostConsoleViewProps> = ({
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2 rounded-[14px] bg-[#141415] border border-[#ededed]/[0.08] p-5 space-y-4">
             <div className="space-y-1">
-              <h2 className="text-[15px] font-semibold text-[#ededed]">Connect from Client</h2>
+              <h2 className="text-[15px] font-semibold text-[#ededed]">
+                {status?.relay_mode ? 'Relay Hub Bridge' : 'Connect from Client'}
+              </h2>
               <p className="text-[13px] text-[#a1a1a6]">
-                Open this URL on your iPhone, iPad, or another browser and select{' '}
-                <strong className="text-[#ededed]">Client</strong> to control ADS-B, AIS, Radio &amp;
-                Audio remotely.
+                {status?.relay_mode
+                  ? status.host_online
+                    ? `Hoster "${status.host_name || 'V4L Hoster'}" is streaming live to this relay hub. Open this URL on any phone or browser as Client.`
+                    : 'Run this command on the Mac or Pi where your RTL-SDR Blog V4L is plugged in to stream it to this Relay Hub:'
+                  : 'Open this URL on your iPhone, iPad, or another browser and select Client to control ADS-B, AIS, Radio & Audio remotely.'}
               </p>
             </div>
+
+            {status?.relay_mode && (
+              <div className="flex items-center gap-2">
+                <input
+                  type="text"
+                  readOnly
+                  value={relayCmd}
+                  aria-label="Hoster bridge command"
+                  className="flex-1 h-10 px-3 rounded-[9px] bg-[#0f0f10] border border-[#ededed]/[0.1] font-mono-num text-[12px] text-[#ededed]"
+                />
+                <button
+                  type="button"
+                  onClick={() => void handleCopyCmd()}
+                  className="h-10 px-3.5 rounded-[9px] inline-flex items-center gap-2 text-[13px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#ededed] border border-[#ededed]/[0.12] cursor-pointer whitespace-nowrap"
+                >
+                  {copiedCmd ? (
+                    <>
+                      <Check className="w-4 h-4 text-[#4cc38a]" />
+                      <span>Copied</span>
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-4 h-4 text-[#a1a1a6]" />
+                      <span>Copy Cmd</span>
+                    </>
+                  )}
+                </button>
+              </div>
+            )}
 
             <div className="flex items-center gap-2">
               <input

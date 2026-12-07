@@ -213,3 +213,49 @@ def test_api_location_eco_and_biast_guard() -> None:
     rel = client.post("/api/hardware/release")
     assert rel.status_code == 200
     assert rel.json()["released_for_sdrpp"] is True
+
+
+def test_relay_hub_host_and_client_flow() -> None:
+    from backend.relay_server import app as relay_app
+
+    client = TestClient(relay_app)
+    offline = client.get("/api/status").json()
+    assert offline["relay_mode"] is True
+    assert offline["host_online"] is False
+
+    no_host = client.post("/api/mode/adsb", json={})
+    assert no_host.status_code == 503
+
+    with client.websocket_connect("/ws/host?name=MacBook-V4L") as host_ws:
+        host_ws.send_json(
+            {
+                "type": "status",
+                "data": {
+                    "mode": "adsb",
+                    "gain_db": 36.0,
+                    "sample_rate_hz": 2400000,
+                    "bias_t": False,
+                    "direct_sampling": False,
+                    "eco_mode": False,
+                    "dongle_connected": True,
+                    "dongle_name": "RTL-SDR Blog V4L (R828S)",
+                    "user_lat": 22.3193,
+                    "user_lon": 114.1694,
+                    "location_source": "default_hk",
+                },
+            }
+        )
+        host_ws.send_json(
+            {
+                "type": "adsb",
+                "data": {"running": True, "aircraft_count": 1, "with_pos_count": 1, "aircraft": [{"hex": "780a1b"}]},
+            }
+        )
+        online = client.get("/api/status").json()
+        assert online["relay_mode"] is True
+        assert online["host_online"] is True
+        assert online["host_name"] == "MacBook-V4L"
+        assert online["mode"] == "adsb"
+
+        snap = client.get("/api/adsb/snapshot").json()
+        assert snap["aircraft_count"] == 1

@@ -15,19 +15,21 @@ interface RoleStarterModalProps {
 
 function formatModeLabel(status: HardwareStatus | null): string {
   if (!status) return 'Connecting...';
+  if (status.relay_mode && !status.host_online) return 'Waiting for Hoster';
   if (!status.dongle_connected) return 'V4L Disconnected';
   if (status.released_for_sdrpp) return 'Released for SDR++';
+  const hostPrefix = status.relay_mode && status.host_name ? `${status.host_name} · ` : '';
   switch (status.mode) {
     case 'adsb':
-      return 'ADS-B 1090 MHz';
+      return `${hostPrefix}ADS-B 1090 MHz`;
     case 'ais':
-      return 'Marine AIS 162 MHz';
+      return `${hostPrefix}Marine AIS 162 MHz`;
     case 'radio':
-      return status.active_preset_name || 'Radio & ATC';
+      return `${hostPrefix}${status.active_preset_name || 'Radio & ATC'}`;
     case 'gps':
-      return 'GPS L1 1575 MHz';
+      return `${hostPrefix}GPS L1 1575 MHz`;
     default:
-      return 'Standby (Ready)';
+      return `${hostPrefix}Standby (Ready)`;
   }
 }
 

@@ -32,10 +32,29 @@ fi
 HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8080}"
 
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --relay)
+      export HK_SDR_RELAY_URL="$2"
+      shift 2
+      ;;
+    --host-name)
+      export HK_SDR_HOST_NAME="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
 echo "Starting HK SDR Hub:"
 echo "  Local: http://localhost:${PORT}"
 if [ -n "$LAN_IP" ]; then
   echo "  Phone / LAN: http://${LAN_IP}:${PORT}"
+fi
+if [ -n "${HK_SDR_RELAY_URL:-}" ]; then
+  echo "  Outbound Relay Hub: ${HK_SDR_RELAY_URL}"
 fi
 
 exec "$REPO_ROOT/.venv/bin/uvicorn" backend.main:app --host "$HOST" --port "$PORT"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
@@ -24,6 +25,7 @@ from backend.config import (
 from backend.enrichment import enrich_aircraft, enrich_vessel
 from backend.gps_service import GpsService
 from backend.hardware_manager import HardwareManager
+from backend.host_relay_client import HostRelayClient
 from backend.radio_service import RadioService, set_bias_t_hardware
 
 
@@ -95,9 +97,25 @@ async def _status_monitor_loop() -> None:
 async def lifespan(_: FastAPI):
     hw.refresh_probe()
     monitor = asyncio.create_task(_status_monitor_loop())
+    relay_url = os.environ.get("HK_SDR_RELAY_URL", "").strip()
+    relay_client: Optional[HostRelayClient] = None
+    if relay_url:
+        relay_client = HostRelayClient(
+            relay_url=relay_url,
+            app=app,
+            hw=hw,
+            adsb=adsb,
+            ais=ais,
+            radio=radio,
+            gps=gps,
+            host_name=os.environ.get("HK_SDR_HOST_NAME", "").strip() or None,
+        )
+        relay_client.start()
     try:
         yield
     finally:
+        if relay_client is not None:
+            await relay_client.stop()
         monitor.cancel()
         try:
             await monitor
