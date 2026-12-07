@@ -1,0 +1,66 @@
+import { HardwareStatus, PresetsPayload } from './types';
+
+async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
+    ...options,
+  });
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = await res.json();
+      if (body?.detail) detail = String(body.detail);
+    } catch {
+      // ignore parse failure
+    }
+    throw new Error(detail);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getStatus: () => requestJson<HardwareStatus>('/api/status'),
+  getPresets: () => requestJson<PresetsPayload>('/api/presets'),
+  startAdsb: (gain_db?: number) =>
+    requestJson<HardwareStatus>('/api/mode/adsb', {
+      method: 'POST',
+      body: JSON.stringify(gain_db !== undefined ? { gain_db } : {}),
+    }),
+  startAis: (gain_db?: number) =>
+    requestJson<HardwareStatus>('/api/mode/ais', {
+      method: 'POST',
+      body: JSON.stringify(gain_db !== undefined ? { gain_db } : {}),
+    }),
+  tuneRadio: (params: {
+    frequency_hz: number;
+    mode: string;
+    bandwidth_hz: number;
+    gain_db?: number;
+    squelch_db?: number;
+    preset_id?: string | null;
+    preset_name?: string | null;
+  }) =>
+    requestJson<HardwareStatus>('/api/mode/radio', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  updateSettings: (params: {
+    gain_db?: number;
+    squelch_db?: number;
+    bias_t?: boolean;
+    confirm_bias_t?: boolean;
+  }) =>
+    requestJson<HardwareStatus>('/api/hardware/settings', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  releaseDongle: () =>
+    requestJson<HardwareStatus>('/api/hardware/release', {
+      method: 'POST',
+    }),
+};
+
+export function wsUrl(path: string): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}${path}`;
+}

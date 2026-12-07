@@ -1,0 +1,398 @@
+{
+  "version": "1.0.0",
+  "region": "Hong Kong",
+  "hardware": {
+    "device": "RTL-SDR Blog V4L",
+    "tuner": "Rafael Micro R828S",
+    "max_sample_rate_hz": 2560000,
+    "default_sample_rate_hz": 2400000,
+    "direct_sampling": false,
+    "bias_t_default": false
+  },
+  "locations": {
+    "hk_center": { "name": "Hong Kong", "lat": 22.3193, "lon": 114.1694 },
+    "vhhh": { "name": "VHHH Chek Lap Kok", "lat": 22.3080, "lon": 113.9185 },
+    "victoria_harbour": { "name": "Victoria Harbour", "lat": 22.2900, "lon": 114.1700 }
+  },
+  "antenna_profiles": {
+    "adsb": {
+      "id": "adsb",
+      "label": "ADS-B (1090 MHz)",
+      "freq_range_mhz": "1090 MHz",
+      "leg_cm_min": 6.5,
+      "leg_cm_max": 6.9,
+      "leg_cm_target": 6.7,
+      "leg_in": "~2.6 in",
+      "orientation": "Vertical",
+      "gain_min_db": 30,
+      "gain_max_db": 40,
+      "gain_default_db": 36,
+      "leg_ratio": 0.07,
+      "note": "Keep both dipole elements vertical and short (6.5-6.9 cm per leg) near a window with clear sky view."
+    },
+    "marine": {
+      "id": "marine",
+      "label": "Marine VHF / AIS (156-162 MHz)",
+      "freq_range_mhz": "156-162 MHz",
+      "leg_cm_min": 44.0,
+      "leg_cm_max": 46.0,
+      "leg_cm_target": 45.0,
+      "leg_in": "~17-18 in",
+      "orientation": "Vertical",
+      "gain_min_db": 25,
+      "gain_max_db": 30,
+      "gain_default_db": 28,
+      "leg_ratio": 0.45,
+      "note": "Vertical polarization matches ship VHF antennas. AIS Ch 87B (161.975) and 88B (162.025) fit inside one 2.4 MHz slice."
+    },
+    "airband": {
+      "id": "airband",
+      "label": "VHF Airband / ATC (118-137 MHz)",
+      "freq_range_mhz": "118-137 MHz",
+      "leg_cm_min": 56.0,
+      "leg_cm_max": 59.0,
+      "leg_cm_target": 57.5,
+      "leg_in": "~22-23 in",
+      "orientation": "Vertical",
+      "gain_min_db": 25,
+      "gain_max_db": 30,
+      "gain_default_db": 28,
+      "leg_ratio": 0.58,
+      "note": "AM modulation, 10 kHz bandwidth. Vertical orientation maximizes line-of-sight to aircraft and VHHH approach."
+    },
+    "fm": {
+      "id": "fm",
+      "label": "FM Broadcast (88-108 MHz)",
+      "freq_range_mhz": "88-108 MHz",
+      "leg_cm_min": 75.0,
+      "leg_cm_max": 80.0,
+      "leg_cm_target": 78.0,
+      "leg_in": "~30 in",
+      "orientation": "Horizontal",
+      "gain_min_db": 15,
+      "gain_max_db": 20,
+      "gain_default_db": 18,
+      "leg_ratio": 0.78,
+      "note": "50 us de-emphasis applied for Hong Kong FM broadcast. Lower gain (15-20 dB) prevents Mt Gough overload."
+    },
+    "hf": {
+      "id": "hf",
+      "label": "HF / Shortwave (0.5-28.8 MHz)",
+      "freq_range_mhz": "0.5-28.8 MHz",
+      "leg_cm_min": 100.0,
+      "leg_cm_max": 100.0,
+      "leg_cm_target": 100.0,
+      "leg_in": "~39 in (max)",
+      "orientation": "Horizontal near window",
+      "gain_min_db": 25,
+      "gain_max_db": 35,
+      "gain_default_db": 30,
+      "leg_ratio": 1.0,
+      "note": "Direct Sampling is ALWAYS disabled. V4L engages its internal 28.8 MHz upconverter automatically."
+    }
+  },
+  "lists": {
+    "HK - Aviation Weather": {
+      "showOnWaterfall": true,
+      "bookmarks": {
+        "VHHH Arrival ATIS": {
+          "frequency": 128200000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "Chek Lap Kok arrival automated terminal information service"
+        },
+        "VHHH Departure ATIS": {
+          "frequency": 127050000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "Chek Lap Kok departure automated terminal information service"
+        },
+        "Hong Kong VHF VOLMET (24/7 Regional Weather)": {
+          "frequency": 128875000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "Continuous regional aviation weather broadcast"
+        }
+      }
+    },
+    "HK - Aviation (VHHH ATC)": {
+      "showOnWaterfall": true,
+      "bookmarks": {
+        "Hong Kong Approach (Primary)": {
+          "frequency": 119100000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH Approach primary sector"
+        },
+        "Hong Kong Approach / Director (Secondary)": {
+          "frequency": 119350000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH Approach and Director secondary"
+        },
+        "Hong Kong Director (Final Sequencing)": {
+          "frequency": 119500000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "Final runway sequencing"
+        },
+        "Hong Kong Tower North": {
+          "frequency": 118200000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH North runway tower"
+        },
+        "Hong Kong Tower South": {
+          "frequency": 118400000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH South runway tower"
+        },
+        "Hong Kong Tower (Secondary)": {
+          "frequency": 118700000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH secondary tower frequency"
+        },
+        "Hong Kong Departure (Primary)": {
+          "frequency": 123800000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH Departure primary"
+        },
+        "Hong Kong Departure (Secondary)": {
+          "frequency": 124050000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH Departure secondary"
+        },
+        "Hong Kong Zone Control (VFR/Local)": {
+          "frequency": 120600000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "Local VFR and helicopter zone control"
+        },
+        "Hong Kong Ground North": {
+          "frequency": 121600000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH North apron and taxiways"
+        },
+        "Hong Kong Ground Midfield": {
+          "frequency": 121875000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH Midfield concourse ground"
+        },
+        "Hong Kong Ground South": {
+          "frequency": 122550000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "VHHH South apron and taxiways"
+        },
+        "Hong Kong Clearance Delivery": {
+          "frequency": 122150000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "IFR clearance delivery"
+        },
+        "Aviation Guard / Emergency": {
+          "frequency": 121500000,
+          "bandwidth": 10000,
+          "mode": "AM",
+          "band": "airband",
+          "notes": "International VHF air distress frequency"
+        },
+        "Mode-S / ADS-B Aircraft Transponders": {
+          "frequency": 1090000000,
+          "bandwidth": 2000000,
+          "mode": "RAW",
+          "band": "adsb",
+          "web_action": "adsb",
+          "notes": "Use ADS-B 1090 MHz mode in HK SDR Hub for live aircraft map"
+        }
+      }
+    },
+    "HK - Marine VHF": {
+      "showOnWaterfall": true,
+      "bookmarks": {
+        "Marine Ch 16 (Distress, Safety & Calling)": {
+          "frequency": 156800000,
+          "bandwidth": 12500,
+          "mode": "NFM",
+          "band": "marine",
+          "notes": "International maritime distress and calling"
+        },
+        "Marine Ch 14 (HK VTS Harbour Sector)": {
+          "frequency": 156700000,
+          "bandwidth": 12500,
+          "mode": "NFM",
+          "band": "marine",
+          "notes": "Hong Kong Vessel Traffic Services Victoria Harbour"
+        },
+        "Marine Ch 12 (HK VTS Eastern Approaches)": {
+          "frequency": 156600000,
+          "bandwidth": 12500,
+          "mode": "NFM",
+          "band": "marine",
+          "notes": "Hong Kong VTS Eastern approaches and Tathong Channel"
+        },
+        "Marine Ch 67 (HK VTS Western Approaches)": {
+          "frequency": 156375000,
+          "bandwidth": 12500,
+          "mode": "NFM",
+          "band": "marine",
+          "notes": "Hong Kong VTS Western approaches and Ma Wan"
+        },
+        "AIS Channel 87B (AIS 1)": {
+          "frequency": 161975000,
+          "bandwidth": 25000,
+          "mode": "NFM",
+          "band": "marine",
+          "web_action": "ais",
+          "notes": "Use Marine AIS mode in HK SDR Hub to decode Ch 87B + 88B together"
+        },
+        "AIS Channel 88B (AIS 2)": {
+          "frequency": 162025000,
+          "bandwidth": 25000,
+          "mode": "NFM",
+          "band": "marine",
+          "web_action": "ais",
+          "notes": "Use Marine AIS mode in HK SDR Hub to decode Ch 87B + 88B together"
+        }
+      }
+    },
+    "HK - FM & AM Radio": {
+      "showOnWaterfall": true,
+      "bookmarks": {
+        "CR1 (Commercial Radio 1 - Mt Gough)": {
+          "frequency": 88100000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 88.1 MHz, 50 us de-emphasis"
+        },
+        "CR2 (Commercial Radio 2 - Mt Gough)": {
+          "frequency": 90300000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 90.3 MHz, 50 us de-emphasis"
+        },
+        "RTHK Radio 1 (Mt Gough)": {
+          "frequency": 92600000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 92.6 MHz, 50 us de-emphasis"
+        },
+        "RTHK Radio 1 (Kowloon Peak)": {
+          "frequency": 94400000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 94.4 MHz, 50 us de-emphasis"
+        },
+        "RTHK Radio 2 (Mt Gough)": {
+          "frequency": 94800000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 94.8 MHz, 50 us de-emphasis"
+        },
+        "RTHK Radio 4 (Mt Gough)": {
+          "frequency": 97600000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 97.6 MHz classical/fine music, 50 us de-emphasis"
+        },
+        "Metro Info (Mt Gough)": {
+          "frequency": 99700000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 99.7 MHz, 50 us de-emphasis"
+        },
+        "Metro Finance (Mt Gough)": {
+          "frequency": 104000000,
+          "bandwidth": 200000,
+          "mode": "WFM",
+          "band": "fm",
+          "deemphasis_us": 50,
+          "notes": "FM 104.0 MHz, 50 us de-emphasis"
+        },
+        "RTHK Radio 3 (English AM/MW)": {
+          "frequency": 567000,
+          "bandwidth": 9000,
+          "mode": "AM",
+          "band": "hf",
+          "notes": "MW 567 kHz (V4L auto 28.8 MHz upconverter, Direct Sampling OFF)"
+        },
+        "RTHK Radio 5 (AM/MW)": {
+          "frequency": 783000,
+          "bandwidth": 9000,
+          "mode": "AM",
+          "band": "hf",
+          "notes": "MW 783 kHz (V4L auto 28.8 MHz upconverter, Direct Sampling OFF)"
+        }
+      }
+    },
+    "HK - HF Shortwave & Weather": {
+      "showOnWaterfall": true,
+      "bookmarks": {
+        "Hong Kong HF VOLMET 6 MHz (H+15 & H+45)": {
+          "frequency": 6679000,
+          "bandwidth": 2800,
+          "mode": "USB",
+          "band": "hf",
+          "notes": "Broadcasts at H+15 and H+45 (V4L auto upconverter, Direct Sampling OFF)"
+        },
+        "Hong Kong HF VOLMET 8 MHz (H+15 & H+45)": {
+          "frequency": 8828000,
+          "bandwidth": 2800,
+          "mode": "USB",
+          "band": "hf",
+          "notes": "Broadcasts at H+15 and H+45 (V4L auto upconverter, Direct Sampling OFF)"
+        },
+        "Hong Kong HF VOLMET 13 MHz (H+15 & H+45)": {
+          "frequency": 13282000,
+          "bandwidth": 2800,
+          "mode": "USB",
+          "band": "hf",
+          "notes": "Broadcasts at H+15 and H+45 (V4L auto upconverter, Direct Sampling OFF)"
+        },
+        "HKO South China Coastal Waters Marine Weather (SSB)": {
+          "frequency": 8812000,
+          "bandwidth": 2800,
+          "mode": "USB",
+          "band": "hf",
+          "notes": "Hong Kong Observatory SSB weather (V4L auto upconverter, Direct Sampling OFF)"
+        }
+      }
+    }
+  }
+}
