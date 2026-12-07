@@ -149,7 +149,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 />
               </svg>
             </div>
-            <span className="text-[14px] font-semibold tracking-tight text-[var(--hk-text)] whitespace-nowrap">
+            <span className="hidden sm:inline text-[14px] font-semibold tracking-tight text-[var(--hk-text)] whitespace-nowrap">
               HK SDR Hub
             </span>
           </div>

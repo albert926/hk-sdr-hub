@@ -514,7 +514,7 @@ export const AisView: React.FC<AisViewProps> = ({
       >
         <div ref={mapElRef} className="w-full h-full" />
 
-        <div className="absolute top-3 left-14 z-[500] flex items-center gap-2 md:gap-3 px-3.5 py-1.5 rounded-full hk-glass-pill max-w-[calc(100%-70px)]">
+        <div className="absolute top-3 left-3 md:left-14 z-[500] flex items-center gap-2 md:gap-3 px-3 py-1.5 rounded-full hk-glass-pill max-w-[calc(100%-24px)] md:max-w-[calc(100%-70px)]">
           <div className="flex items-center gap-2 shrink-0">
             <span
               className={`w-2 h-2 rounded-full ${isRunning ? 'bg-[#4cc38a]' : 'bg-[#85858b]'}`}
@@ -532,14 +532,15 @@ export const AisView: React.FC<AisViewProps> = ({
         </div>
 
         {/* Bottom-left floating map actions */}
-        <div className="absolute bottom-4 left-3 z-[500] flex flex-wrap items-center gap-2">
+        <div className="absolute bottom-3 left-3 z-[500] flex items-center gap-1.5 md:gap-2">
           <button
             type="button"
             onClick={() => mapRef.current?.setView(HARBOUR_CENTER, 12)}
-            className="h-8 px-3 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] text-[var(--hk-text)] cursor-pointer hover:opacity-95"
+            className="h-8 px-2.5 sm:px-3 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] text-[var(--hk-text)] cursor-pointer hover:opacity-95"
+            aria-label="Center harbour"
           >
             <Crosshair className="w-3.5 h-3.5 text-[var(--hk-text-secondary)] stroke-[1.6]" />
-            <span>Harbour</span>
+            <span className="hidden sm:inline">Harbour</span>
           </button>
 
           <MapStylePicker
@@ -559,7 +560,7 @@ export const AisView: React.FC<AisViewProps> = ({
               className="h-8 px-3 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] text-[var(--hk-text)] cursor-pointer hover:opacity-95"
             >
               <LocateFixed className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
-              <span>{gpsBusy ? 'Scanning GPS...' : 'Locate me'}</span>
+              <span className="hidden sm:inline">{gpsBusy ? 'Scanning GPS...' : 'Locate me'}</span>
             </button>
 
             {locateMenuOpen && (
@@ -612,10 +613,10 @@ export const AisView: React.FC<AisViewProps> = ({
         <button
           type="button"
           onClick={() => setMobileDrawerOpen(true)}
-          className="md:hidden absolute bottom-4 right-3 z-[500] h-8 px-3.5 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] text-[var(--hk-text)] cursor-pointer"
+          className="md:hidden absolute bottom-3 right-3 z-[500] h-8 px-3 rounded-full hk-glass-pill flex items-center gap-1.5 text-[12px] font-medium text-[var(--hk-text)] cursor-pointer"
         >
           <List className="w-3.5 h-3.5 text-[var(--hk-accent)] stroke-[1.6]" />
-          <span>Vessels ({snapshot.vessel_count})</span>
+          <span>{snapshot.vessel_count}</span>
         </button>
 
         {(gpsNotice || mapFallbackNotice) && (

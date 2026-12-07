@@ -3,20 +3,21 @@ import { AudioMeta } from './types';
 
 /**
  * Low-latency Web Audio player consuming 48 kHz (standard) or 24 kHz (Eco mode)
- * mono int16 PCM binary frames over /ws/audio with adaptive linear resampling.
+ * mono int16 PCM binary frames over /ws/audio.
+ *
+ * Uses scheduled AudioBufferSourceNode playback (no deprecated ScriptProcessorNode)
+ * so it works reliably on iOS Safari (iPhone/iPad), Android Chrome, and Desktop browsers.
  */
 export class PcmStreamPlayer {
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
-  private procNode: ScriptProcessorNode | null = null;
   private ws: WebSocket | null = null;
-  private ring = new Float32Array(48000 * 2);
-  private writeIdx = 0;
-  private readIdx = 0;
-  private available = 0;
+  private nextPlayTime = 0;
   private muted = false;
   private volume = 0.85;
   private inputSampleRate = 48000;
+  private reconnectTimer: number | null = null;
+  private shouldStayConnected = false;
   private onMeta?: (meta: AudioMeta) => void;
   private onStateChange?: (connected: boolean, needsGesture: boolean) => void;
 
@@ -28,43 +29,22 @@ export class PcmStreamPlayer {
     this.onStateChange = onStateChange;
   }
 
+  /**
+   * Call synchronously inside a user tap/click handler to unlock iOS/Safari AudioContext.
+   */
   public async ensureAudioReady(): Promise<boolean> {
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-      this.ctx = new AudioCtx({ sampleRate: 48000 });
+      // Do NOT force sampleRate on iOS Safari (44.1kHz vs 48kHz hardware native rate)
+      this.ctx = new AudioCtx();
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = this.muted ? 0 : this.volume;
-
-      this.procNode = this.ctx.createScriptProcessor(2048, 0, 1);
-      this.procNode.onaudioprocess = (ev) => {
-        const out = ev.outputBuffer.getChannelData(0);
-        const len = out.length;
-        if (this.available < len) {
-          const avail = this.available;
-          for (let i = 0; i < avail; i++) {
-            out[i] = this.ring[this.readIdx];
-            this.readIdx = (this.readIdx + 1) % this.ring.length;
-          }
-          for (let i = avail; i < len; i++) {
-            out[i] = 0;
-          }
-          this.available = 0;
-        } else {
-          for (let i = 0; i < len; i++) {
-            out[i] = this.ring[this.readIdx];
-            this.readIdx = (this.readIdx + 1) % this.ring.length;
-          }
-          this.available -= len;
-        }
-      };
-
-      this.procNode.connect(this.gainNode);
       this.gainNode.connect(this.ctx.destination);
     }
 
-    if (this.ctx.state === 'suspended') {
+    if (this.ctx.state !== 'running') {
       try {
         await this.ctx.resume();
       } catch {
@@ -72,12 +52,29 @@ export class PcmStreamPlayer {
         return false;
       }
     }
+
+    // Play a 1-sample silent buffer to guarantee iOS WebKit audio hardware unlock
+    try {
+      const silent = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
+      const src = this.ctx.createBufferSource();
+      src.buffer = silent;
+      src.connect(this.gainNode || this.ctx.destination);
+      src.start(0);
+    } catch {
+      // ignore
+    }
+
     const suspended = this.ctx.state !== 'running';
     this.onStateChange?.(Boolean(this.ws && this.ws.readyState === WebSocket.OPEN), suspended);
     return !suspended;
   }
 
   public connect(): void {
+    this.shouldStayConnected = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (
       this.ws &&
       (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
@@ -111,35 +108,7 @@ export class PcmStreamPlayer {
       }
 
       if (ev.data instanceof ArrayBuffer) {
-        const i16 = new Int16Array(ev.data);
-        const targetRate = this.ctx?.sampleRate || 48000;
-        const ratio = targetRate / Math.max(8000, this.inputSampleRate);
-        const outCount = Math.max(1, Math.round(i16.length * ratio));
-
-        if (this.available + outCount > targetRate * 0.25) {
-          const drop = Math.max(0, this.available - 4096);
-          this.readIdx = (this.readIdx + drop) % this.ring.length;
-          this.available -= drop;
-        }
-
-        if (Math.abs(ratio - 1.0) < 0.01) {
-          for (let i = 0; i < i16.length; i++) {
-            this.ring[this.writeIdx] = i16[i] / 32768.0;
-            this.writeIdx = (this.writeIdx + 1) % this.ring.length;
-          }
-          this.available = Math.min(this.ring.length, this.available + i16.length);
-        } else {
-          for (let i = 0; i < outCount; i++) {
-            const srcPos = i / ratio;
-            const idx0 = Math.min(i16.length - 1, Math.floor(srcPos));
-            const idx1 = Math.min(i16.length - 1, idx0 + 1);
-            const frac = srcPos - idx0;
-            const s = ((1 - frac) * i16[idx0] + frac * i16[idx1]) / 32768.0;
-            this.ring[this.writeIdx] = s;
-            this.writeIdx = (this.writeIdx + 1) % this.ring.length;
-          }
-          this.available = Math.min(this.ring.length, this.available + outCount);
-        }
+        this.schedulePcmChunk(ev.data);
       }
     };
 
@@ -148,10 +117,53 @@ export class PcmStreamPlayer {
         this.ws = null;
       }
       this.onStateChange?.(false, Boolean(!this.ctx || this.ctx.state !== 'running'));
+      if (this.shouldStayConnected) {
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = null;
+          if (this.shouldStayConnected) {
+            this.connect();
+          }
+        }, 1500);
+      }
     };
   }
 
+  private schedulePcmChunk(buffer: ArrayBuffer): void {
+    if (!this.ctx || !this.gainNode) return;
+    if (this.ctx.state !== 'running') {
+      this.onStateChange?.(true, true);
+      return;
+    }
+
+    const i16 = new Int16Array(buffer);
+    if (i16.length === 0) return;
+
+    const srcRate = Math.max(8000, this.inputSampleRate || 48000);
+    const audioBuf = this.ctx.createBuffer(1, i16.length, srcRate);
+    const ch = audioBuf.getChannelData(0);
+    for (let i = 0; i < i16.length; i++) {
+      ch[i] = i16[i] / 32768.0;
+    }
+
+    const now = this.ctx.currentTime;
+    // Keep latency tight (~60-250ms): reset schedule if fallen behind or drifted too far ahead
+    if (this.nextPlayTime < now + 0.015 || this.nextPlayTime > now + 0.35) {
+      this.nextPlayTime = now + 0.06;
+    }
+
+    const src = this.ctx.createBufferSource();
+    src.buffer = audioBuf;
+    src.connect(this.gainNode);
+    src.start(this.nextPlayTime);
+    this.nextPlayTime += audioBuf.duration;
+  }
+
   public disconnect(): void {
+    this.shouldStayConnected = false;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.ws) {
       this.ws.close();
       this.ws = null;
@@ -174,8 +186,6 @@ export class PcmStreamPlayer {
   }
 
   public clearBuffer(): void {
-    this.writeIdx = 0;
-    this.readIdx = 0;
-    this.available = 0;
+    this.nextPlayTime = 0;
   }
 }

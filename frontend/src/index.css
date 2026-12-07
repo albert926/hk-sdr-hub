@@ -209,6 +209,12 @@ html[data-theme] .divide-\[\#ededed\]\/\[0\.06\] > :not(:last-child) {
   background-color: var(--hk-surface-raised) !important;
 }
 
+@media (max-width: 767px) {
+  .leaflet-control-zoom {
+    display: none !important;
+  }
+}
+
 .hk-ring-label,
 .ring-label {
   background: transparent;

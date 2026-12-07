@@ -114,6 +114,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
   const [selectedCategory, setSelectedCategory] = useState('FM Networks (HK & PRD)');
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileDeckOpen, setMobileDeckOpen] = useState(false);
+  const [expandedNetId, setExpandedNetId] = useState<string | null>(null);
 
   const activeFreqHz = status?.active_freq_hz ?? 94800000;
   const [freqInputMhz, setFreqInputMhz] = useState((activeFreqHz / 1_000_000).toFixed(3));
@@ -489,43 +490,90 @@ export const RadioView: React.FC<RadioViewProps> = ({
           }}
         />
 
-        <div className="px-4 md:px-6 py-3 border-b border-[#ededed]/[0.08] bg-[#141415] space-y-2.5 shrink-0">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <h1 className="text-[15px] font-medium text-[#ededed]">
+        {/* Mobile quick audio bar (always visible on phones so audio unlock/mute is 1 tap) */}
+        <div className="md:hidden px-3 py-2 border-b border-[var(--hk-border)] hk-glass-bar flex items-center justify-between gap-2 shrink-0">
+          <div className="min-w-0 flex items-center gap-2">
+            <span
+              className={`w-2 h-2 rounded-full shrink-0 ${
+                isRadioActive && audioConnected ? 'bg-[#4cc38a]' : 'bg-[#85858b]'
+              }`}
+            />
+            <div className="min-w-0">
+              <div className="text-[12px] font-semibold font-mono-num text-[var(--hk-text)] truncate">
+                {(activeFreqHz / 1_000_000).toFixed(3)} MHz · {demodMode}
+              </div>
+              <div className="text-[11px] text-[var(--hk-text-muted)] truncate">
+                {status?.active_preset_name || 'Tap a station below'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-1.5 shrink-0">
+            {isRadioActive && needsAudioGesture ? (
+              <button
+                type="button"
+                onClick={onUnlockAudio}
+                className="h-8 px-3 rounded-full bg-[var(--hk-accent)] text-[var(--hk-accent-fg)] text-[12px] font-semibold flex items-center gap-1.5 cursor-pointer"
+              >
+                <Volume2 className="w-3.5 h-3.5" />
+                <span>Play audio</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  onUnlockAudio();
+                  onToggleMute();
+                }}
+                className="w-8 h-8 rounded-full bg-[var(--hk-surface)] border border-[var(--hk-border)] flex items-center justify-center text-[var(--hk-text)] cursor-pointer"
+                aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+              >
+                {muted ? (
+                  <VolumeX className="w-4 h-4 text-[#e5484d]" />
+                ) : (
+                  <Volume2 className="w-4 h-4 text-[#4cc38a]" />
+                )}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setMobileDeckOpen(true)}
+              className="h-8 px-2.5 rounded-full bg-[var(--hk-surface)] border border-[var(--hk-border)] flex items-center gap-1 text-[12px] text-[var(--hk-text)] cursor-pointer"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[var(--hk-accent)]" />
+              <span>Tuner</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="px-3 md:px-6 py-2.5 md:py-3 border-b border-[#ededed]/[0.08] bg-[#141415] space-y-2 shrink-0">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <h1 className="hidden sm:block text-[15px] font-medium text-[#ededed] truncate">
                 Hong Kong & PRD radio
               </h1>
               <button
                 type="button"
                 onClick={onScanFmBand}
                 disabled={scanningFm}
-                className="h-7 px-2.5 rounded-[6px] text-[12px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#38a3b8] border border-[#38a3b8]/35 flex items-center gap-1.5 cursor-pointer disabled:opacity-60"
+                className="h-8 px-2.5 rounded-lg text-[12px] font-medium bg-[#19191b] hover:bg-[#232325] text-[#38a3b8] border border-[#38a3b8]/35 flex items-center gap-1.5 cursor-pointer disabled:opacity-60 whitespace-nowrap"
               >
                 <Activity className="w-3.5 h-3.5 stroke-[1.5]" />
-                <span>{scanningFm ? 'Scanning 87.5–108...' : 'Scan FM band'}</span>
+                <span>{scanningFm ? 'Scanning...' : 'Scan FM'}</span>
               </button>
             </div>
 
-            <div className="flex items-center gap-2">
-              <div className="relative w-44 sm:w-56">
+            <div className="flex-1 sm:flex-none flex items-center justify-end gap-2 min-w-0">
+              <div className="relative flex-1 sm:w-56">
                 <Search className="w-4 h-4 text-[#85858b] stroke-[1.5] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
                   onChange={(e) => setSearchQuery(e.target.value)}
                   placeholder="Search station or site"
-                  className="w-full h-8 pl-8 pr-3 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.08] text-[13px] text-[#ededed] placeholder-[#85858b] focus:outline-none focus:border-[#38a3b8]"
+                  className="w-full h-8 pl-8 pr-3 rounded-lg bg-[#19191b] border border-[#ededed]/[0.08] text-[13px] text-[#ededed] placeholder-[#85858b] focus:outline-none focus:border-[#38a3b8]"
                 />
               </div>
-
-              <button
-                type="button"
-                onClick={() => setMobileDeckOpen(true)}
-                className="md:hidden h-8 px-2.5 rounded-[8px] bg-[#19191b] border border-[#ededed]/[0.1] flex items-center gap-1.5 text-[12px] text-[#ededed]"
-              >
-                <SlidersHorizontal className="w-4 h-4 text-[#38a3b8] stroke-[1.5]" />
-                <span>Tuner</span>
-              </button>
             </div>
           </div>
 
@@ -606,8 +654,29 @@ export const RadioView: React.FC<RadioViewProps> = ({
                       )}
                     </div>
 
+                    {/* Mobile sites toggle (collapsed by default on phones to avoid button clutter) */}
+                    {net.transmitters.length > 1 && (
+                      <div className="mt-2 md:hidden">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setExpandedNetId((prev) => (prev === net.id ? null : net.id))
+                          }
+                          className="text-[11px] font-medium text-[#38a3b8] cursor-pointer"
+                        >
+                          {expandedNetId === net.id
+                            ? 'Hide transmitter sites'
+                            : `All ${net.transmitters.length} transmitter sites ▾`}
+                        </button>
+                      </div>
+                    )}
+
                     {/* All transmitter sites inside this station */}
-                    <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    <div
+                      className={`mt-2.5 flex-wrap gap-1.5 ${
+                        expandedNetId === net.id ? 'flex' : 'hidden md:flex'
+                      }`}
+                    >
                       {net.transmitters.map((tx) => {
                         const txActive =
                           isRadioActive && status?.active_freq_hz === tx.frequency_hz;
