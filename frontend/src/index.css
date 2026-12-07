@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "leaflet/dist/leaflet.css";
+@import "maplibre-gl/dist/maplibre-gl.css";
 
 @layer base {
   :root {
@@ -49,6 +50,10 @@
 .leaflet-container {
   background: #0c0d0f !important;
   font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif !important;
+}
+
+.leaflet-maplibre-gl {
+  z-index: 100 !important;
 }
 
 .hk-osm-dark .leaflet-tile-pane {

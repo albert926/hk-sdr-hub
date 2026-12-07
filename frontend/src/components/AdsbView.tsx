@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { mountBaseMapLayer } from '../mapLayerHelper';
 import { MAP_STYLES, MapStyleId, getMapStyle } from '../mapStyles';
 import { AdsbSnapshot, AircraftEnrichment, AircraftRecord, HardwareStatus } from '../types';
 import { MapStylePicker } from './MapStylePicker';
@@ -71,7 +72,6 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
 }) => {
   const mapElRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const tileLayerRef = useRef<L.TileLayer | null>(null);
   const aircraftLayerRef = useRef<L.LayerGroup | null>(null);
   const trailLayerRef = useRef<L.LayerGroup | null>(null);
   const refLayerRef = useRef<L.LayerGroup | null>(null);
@@ -84,8 +84,9 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
   const [filterQuery, setFilterQuery] = useState('');
   const [mapStyleId, setMapStyleId] = useState<MapStyleId>(() => {
     const saved = localStorage.getItem('hk_sdr_map_style') as MapStyleId | null;
-    return saved && MAP_STYLES.some((s) => s.id === saved) ? saved : 'dark_lowkey';
+    return saved && MAP_STYLES.some((s) => s.id === saved) ? saved : 'ofm_dark';
   });
+  const [mapFallbackNotice, setMapFallbackNotice] = useState<string | null>(null);
   const [showRings, setShowRings] = useState(true);
   const [showTrails, setShowTrails] = useState(true);
   const [locateMenuOpen, setLocateMenuOpen] = useState(false);
@@ -147,13 +148,6 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       attributionControl: true,
     });
 
-    const spec = getMapStyle(mapStyleId);
-    tileLayerRef.current = L.tileLayer(spec.url, {
-      attribution: spec.attribution,
-      subdomains: spec.subdomains || 'abc',
-      maxZoom: spec.maxZoom,
-    }).addTo(map);
-
     refLayerRef.current = L.layerGroup().addTo(map);
     trailLayerRef.current = L.layerGroup().addTo(map);
     aircraftLayerRef.current = L.layerGroup().addTo(map);
@@ -168,25 +162,20 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
-      tileLayerRef.current = null;
     };
   }, []);
 
-  // Swap tile layer dynamically when user picks a map mode
+  // Swap OpenFreeMap vector / raster base layer dynamically with OSM raster fallback
   useEffect(() => {
     localStorage.setItem('hk_sdr_map_style', mapStyleId);
     const map = mapRef.current;
     if (!map) return;
-    if (tileLayerRef.current) {
-      map.removeLayer(tileLayerRef.current);
-    }
+    setMapFallbackNotice(null);
     const spec = getMapStyle(mapStyleId);
-    tileLayerRef.current = L.tileLayer(spec.url, {
-      attribution: spec.attribution,
-      subdomains: spec.subdomains || 'abc',
-      maxZoom: spec.maxZoom,
-    }).addTo(map);
-    tileLayerRef.current.bringToBack();
+    return mountBaseMapLayer(map, spec, (reason) => {
+      setMapFallbackNotice(reason);
+      window.setTimeout(() => setMapFallbackNotice(null), 5000);
+    });
   }, [mapStyleId]);
 
   useEffect(() => {
@@ -636,9 +625,9 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           <span>Aircraft ({snapshot.aircraft_count})</span>
         </button>
 
-        {gpsNotice && (
+        {(gpsNotice || mapFallbackNotice) && (
           <div className="absolute top-14 left-14 z-[500] max-w-sm px-3 py-2 rounded-[8px] bg-[#19191b] border border-[#38a3b8]/40 text-[12px] text-[#ededed]">
-            {gpsNotice}
+            {gpsNotice || mapFallbackNotice}
           </div>
         )}
 

@@ -67,7 +67,7 @@ export const MapStylePicker: React.FC<MapStylePickerProps> = ({
         <div
           role="dialog"
           aria-label="Map modes and overlays"
-          className="absolute bottom-10 left-0 w-80 p-4 rounded-[12px] bg-[#141415] border border-[#ededed]/[0.14] shadow-2xl z-[600] space-y-3"
+          className="absolute bottom-10 left-0 w-[340px] p-4 rounded-[12px] bg-[#141415] border border-[#ededed]/[0.14] shadow-2xl z-[600] space-y-3"
         >
           <div className="flex items-center justify-between">
             <span className="text-[13px] font-medium text-[#ededed]">Map modes</span>

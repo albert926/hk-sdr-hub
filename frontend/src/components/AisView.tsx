@@ -13,6 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { api } from '../api';
+import { mountBaseMapLayer } from '../mapLayerHelper';
 import { MAP_STYLES, MapStyleId, SEAMARK_TILE_URL, getMapStyle } from '../mapStyles';
 import { AisSnapshot, HardwareStatus, VesselEnrichment, VesselRecord } from '../types';
 import { MapStylePicker } from './MapStylePicker';
@@ -78,7 +79,6 @@ export const AisView: React.FC<AisViewProps> = ({
 }) => {
   const mapElRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
-  const tileLayerRef = useRef<L.TileLayer | null>(null);
   const seamarkLayerRef = useRef<L.TileLayer | null>(null);
   const vesselLayerRef = useRef<L.LayerGroup | null>(null);
   const trackLayerRef = useRef<L.LayerGroup | null>(null);
@@ -92,8 +92,9 @@ export const AisView: React.FC<AisViewProps> = ({
   const [filterQuery, setFilterQuery] = useState('');
   const [mapStyleId, setMapStyleId] = useState<MapStyleId>(() => {
     const saved = localStorage.getItem('hk_sdr_map_style') as MapStyleId | null;
-    return saved && MAP_STYLES.some((s) => s.id === saved) ? saved : 'dark_lowkey';
+    return saved && MAP_STYLES.some((s) => s.id === saved) ? saved : 'ofm_dark';
   });
+  const [mapFallbackNotice, setMapFallbackNotice] = useState<string | null>(null);
   const [showSeamarks, setShowSeamarks] = useState(true);
   const [showTrails, setShowTrails] = useState(true);
   const [locateMenuOpen, setLocateMenuOpen] = useState(false);
@@ -155,17 +156,11 @@ export const AisView: React.FC<AisViewProps> = ({
       attributionControl: true,
     });
 
-    const spec = getMapStyle(mapStyleId);
-    tileLayerRef.current = L.tileLayer(spec.url, {
-      attribution: `${spec.attribution} &copy; OpenSeaMap`,
-      subdomains: spec.subdomains || 'abc',
-      maxZoom: spec.maxZoom,
-    }).addTo(map);
-
     seamarkLayerRef.current = L.tileLayer(SEAMARK_TILE_URL, {
       maxZoom: 18,
       className: 'hk-seamark-layer',
       opacity: 0.9,
+      zIndex: 250,
     }).addTo(map);
 
     homeLayerRef.current = L.layerGroup().addTo(map);
@@ -182,7 +177,6 @@ export const AisView: React.FC<AisViewProps> = ({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
-      tileLayerRef.current = null;
     };
   }, []);
 
@@ -190,16 +184,12 @@ export const AisView: React.FC<AisViewProps> = ({
     localStorage.setItem('hk_sdr_map_style', mapStyleId);
     const map = mapRef.current;
     if (!map) return;
-    if (tileLayerRef.current) {
-      map.removeLayer(tileLayerRef.current);
-    }
+    setMapFallbackNotice(null);
     const spec = getMapStyle(mapStyleId);
-    tileLayerRef.current = L.tileLayer(spec.url, {
-      attribution: `${spec.attribution} &copy; OpenSeaMap`,
-      subdomains: spec.subdomains || 'abc',
-      maxZoom: spec.maxZoom,
-    }).addTo(map);
-    tileLayerRef.current.bringToBack();
+    return mountBaseMapLayer(map, spec, (reason) => {
+      setMapFallbackNotice(reason);
+      window.setTimeout(() => setMapFallbackNotice(null), 5000);
+    });
   }, [mapStyleId]);
 
   useEffect(() => {
@@ -597,9 +587,9 @@ export const AisView: React.FC<AisViewProps> = ({
           <span>Vessels ({snapshot.vessel_count})</span>
         </button>
 
-        {gpsNotice && (
+        {(gpsNotice || mapFallbackNotice) && (
           <div className="absolute top-14 left-14 z-[500] max-w-sm px-3 py-2 rounded-[8px] bg-[#19191b] border border-[#38a3b8]/40 text-[12px] text-[#ededed]">
-            {gpsNotice}
+            {gpsNotice || mapFallbackNotice}
           </div>
         )}
 
