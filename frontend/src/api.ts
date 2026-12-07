@@ -1,4 +1,11 @@
-import { FmNetwork, GpsSnapshot, HardwareStatus, PresetsPayload } from './types';
+import {
+  AircraftEnrichment,
+  FmNetwork,
+  GpsSnapshot,
+  HardwareStatus,
+  PresetsPayload,
+  VesselEnrichment,
+} from './types';
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -77,6 +84,17 @@ export const api = {
     requestJson<HardwareStatus>('/api/hardware/release', {
       method: 'POST',
     }),
+  enrichAircraft: (hex: string, callsign?: string | null) => {
+    const qs = callsign ? `?callsign=${encodeURIComponent(callsign)}` : '';
+    return requestJson<AircraftEnrichment>(`/api/enrich/aircraft/${encodeURIComponent(hex)}${qs}`);
+  },
+  enrichVessel: (mmsi: string, shipname?: string | null, imo?: number | null) => {
+    const params = new URLSearchParams();
+    if (shipname) params.set('shipname', shipname);
+    if (imo && imo > 0) params.set('imo', String(imo));
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    return requestJson<VesselEnrichment>(`/api/enrich/vessel/${encodeURIComponent(mmsi)}${qs}`);
+  },
 };
 
 export function wsUrl(path: string): string {

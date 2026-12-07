@@ -1,7 +1,21 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { Anchor, Crosshair, Layers, List, LocateFixed, Satellite, Ship, X } from 'lucide-react';
-import { AisSnapshot, HardwareStatus, VesselRecord } from '../types';
+import {
+  Anchor,
+  Check,
+  Copy,
+  Crosshair,
+  ExternalLink,
+  List,
+  LocateFixed,
+  Satellite,
+  Ship,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import { MAP_STYLES, MapStyleId, SEAMARK_TILE_URL, getMapStyle } from '../mapStyles';
+import { AisSnapshot, HardwareStatus, VesselEnrichment, VesselRecord } from '../types';
+import { MapStylePicker } from './MapStylePicker';
 
 interface AisViewProps {
   status: HardwareStatus | null;
@@ -64,21 +78,31 @@ export const AisView: React.FC<AisViewProps> = ({
 }) => {
   const mapElRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
   const seamarkLayerRef = useRef<L.TileLayer | null>(null);
   const vesselLayerRef = useRef<L.LayerGroup | null>(null);
   const trackLayerRef = useRef<L.LayerGroup | null>(null);
   const homeLayerRef = useRef<L.LayerGroup | null>(null);
 
   const [selectedMmsi, setSelectedMmsi] = useState<string | null>(null);
+  const [enrichment, setEnrichment] = useState<VesselEnrichment | null>(null);
+  const [enrichLoading, setEnrichLoading] = useState(false);
+  const [copiedCoords, setCopiedCoords] = useState(false);
+
   const [filterQuery, setFilterQuery] = useState('');
-  const [darkOsm, setDarkOsm] = useState(true);
+  const [mapStyleId, setMapStyleId] = useState<MapStyleId>(() => {
+    const saved = localStorage.getItem('hk_sdr_map_style') as MapStyleId | null;
+    return saved && MAP_STYLES.some((s) => s.id === saved) ? saved : 'dark_lowkey';
+  });
   const [showSeamarks, setShowSeamarks] = useState(true);
+  const [showTrails, setShowTrails] = useState(true);
   const [locateMenuOpen, setLocateMenuOpen] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   const userLat = status?.user_lat ?? 22.3193;
   const userLon = status?.user_lon ?? 114.1694;
   const isRunning = status?.mode === 'ais' && snapshot.running;
+  const activeStyle = getMapStyle(mapStyleId);
 
   const filteredVessels = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -97,6 +121,30 @@ export const AisView: React.FC<AisViewProps> = ({
     return snapshot.vessels.find((v) => v.mmsi === selectedMmsi) || null;
   }, [snapshot.vessels, selectedMmsi]);
 
+  // Fetch free ITU MID flag & Wikimedia Commons ship photo when selected
+  useEffect(() => {
+    if (!selectedMmsi) {
+      setEnrichment(null);
+      return;
+    }
+    let cancelled = false;
+    setEnrichLoading(true);
+    api
+      .enrichVessel(selectedMmsi, selectedVessel?.shipname, selectedVessel?.imo)
+      .then((res) => {
+        if (!cancelled) setEnrichment(res);
+      })
+      .catch(() => {
+        if (!cancelled) setEnrichment(null);
+      })
+      .finally(() => {
+        if (!cancelled) setEnrichLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedMmsi, selectedVessel?.shipname, selectedVessel?.imo]);
+
   useEffect(() => {
     if (!mapElRef.current || mapRef.current) return;
 
@@ -107,13 +155,14 @@ export const AisView: React.FC<AisViewProps> = ({
       attributionControl: true,
     });
 
-    // Open, free OpenStreetMap + OpenSeaMap nautical seamarks
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap &copy; OpenSeaMap',
-      maxZoom: 18,
+    const spec = getMapStyle(mapStyleId);
+    tileLayerRef.current = L.tileLayer(spec.url, {
+      attribution: `${spec.attribution} &copy; OpenSeaMap`,
+      subdomains: spec.subdomains || 'abc',
+      maxZoom: spec.maxZoom,
     }).addTo(map);
 
-    seamarkLayerRef.current = L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', {
+    seamarkLayerRef.current = L.tileLayer(SEAMARK_TILE_URL, {
       maxZoom: 18,
       className: 'hk-seamark-layer',
       opacity: 0.9,
@@ -133,8 +182,25 @@ export const AisView: React.FC<AisViewProps> = ({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
+      tileLayerRef.current = null;
     };
   }, []);
+
+  useEffect(() => {
+    localStorage.setItem('hk_sdr_map_style', mapStyleId);
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+    const spec = getMapStyle(mapStyleId);
+    tileLayerRef.current = L.tileLayer(spec.url, {
+      attribution: `${spec.attribution} &copy; OpenSeaMap`,
+      subdomains: spec.subdomains || 'abc',
+      maxZoom: spec.maxZoom,
+    }).addTo(map);
+    tileLayerRef.current.bringToBack();
+  }, [mapStyleId]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -175,7 +241,7 @@ export const AisView: React.FC<AisViewProps> = ({
 
     snapshot.vessels.forEach((v) => {
       const isSelected = v.mmsi === selectedMmsi;
-      if (v.trail.length >= 2 && isSelected) {
+      if (showTrails && v.trail.length >= 2 && isSelected) {
         L.polyline(v.trail, {
           color: '#38a3b8',
           weight: 2,
@@ -198,7 +264,7 @@ export const AisView: React.FC<AisViewProps> = ({
         marker.addTo(vLayer);
       }
     });
-  }, [snapshot.vessels, selectedMmsi]);
+  }, [snapshot.vessels, selectedMmsi, showTrails]);
 
   const handleSelectRow = (v: VesselRecord) => {
     setSelectedMmsi(v.mmsi);
@@ -208,29 +274,121 @@ export const AisView: React.FC<AisViewProps> = ({
     }
   };
 
+  const handleCopyTargetGps = (lat: number, lon: number) => {
+    const text = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedCoords(true);
+    window.setTimeout(() => setCopiedCoords(false), 1800);
+  };
+
   const sidebarContent = (
     <>
       {selectedVessel && (
-        <div className="p-4 border-b border-[#ededed]/[0.08] bg-[#19191b] shrink-0 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-[14px] font-medium text-[#ededed] truncate">
-                {selectedVessel.shipname || `MMSI ${selectedVessel.mmsi}`}
+        <div className="p-4 border-b border-[#ededed]/[0.08] bg-[#19191b] shrink-0 space-y-3 max-h-[55%] overflow-y-auto">
+          {/* Vessel Photo Header */}
+          <div className="relative h-32 rounded-[10px] overflow-hidden bg-[#0f0f10] border border-[#ededed]/[0.08] flex items-center justify-center">
+            {enrichment?.photo_url ? (
+              <>
+                <img
+                  src={enrichment.photo_url}
+                  alt={selectedVessel.shipname || selectedVessel.mmsi}
+                  className="w-full h-full object-cover"
+                />
+                {enrichment.photo_credit && (
+                  <a
+                    href={enrichment.photo_link || '#'}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded-[4px] bg-[#0f0f10]/80 text-[11px] text-[#a1a1a6] hover:text-[#ededed] flex items-center gap-1 max-w-[85%] truncate"
+                  >
+                    <span className="truncate">© {enrichment.photo_credit}</span>
+                    <ExternalLink className="w-3 h-3 stroke-[1.5] shrink-0" />
+                  </a>
+                )}
+              </>
+            ) : (
+              <div className="flex flex-col items-center gap-1.5 text-[#85858b]">
+                <Ship className="w-6 h-6 stroke-[1.5]" />
+                <span className="text-[11px]">
+                  {enrichLoading ? 'Searching Wikimedia Commons...' : 'No vessel photo indexed'}
+                </span>
               </div>
-              <div className="text-[12px] font-mono-num text-[#85858b] truncate">
-                MMSI {selectedVessel.mmsi}
-                {selectedVessel.channel ? ` · Ch ${selectedVessel.channel}` : ''}
-              </div>
-            </div>
+            )}
+
             <button
               type="button"
               onClick={() => setSelectedMmsi(null)}
-              className="text-[12px] text-[#a1a1a6] hover:text-[#ededed] px-2 py-1 rounded-[6px] bg-[#232325] cursor-pointer shrink-0"
+              className="absolute top-2 right-2 w-7 h-7 rounded-[6px] bg-[#0f0f10]/80 hover:bg-[#232325] text-[#ededed] flex items-center justify-center cursor-pointer"
+              aria-label="Close vessel inspector"
             >
-              Clear
+              <X className="w-4 h-4 stroke-[1.5]" />
             </button>
           </div>
 
+          {/* Identity & Flag State */}
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[15px] font-medium text-[#ededed] truncate">
+                {selectedVessel.shipname || `MMSI ${selectedVessel.mmsi}`}
+              </div>
+              {enrichment?.flag_country && (
+                <span className="px-2 py-0.5 rounded-[4px] bg-[#232325] border border-[#ededed]/[0.1] text-[11px] text-[#38a3b8] shrink-0">
+                  {enrichment.flag_country}
+                </span>
+              )}
+            </div>
+            <div className="text-[12px] font-mono-num text-[#85858b] mt-0.5 truncate">
+              MMSI {selectedVessel.mmsi}
+              {selectedVessel.imo ? ` · IMO ${selectedVessel.imo}` : ''}
+              {selectedVessel.channel ? ` · Ch ${selectedVessel.channel}` : ''}
+            </div>
+            {(selectedVessel.length_m || selectedVessel.draught_m) && (
+              <div className="text-[12px] font-mono-num text-[#a1a1a6] mt-0.5">
+                {selectedVessel.length_m && selectedVessel.beam_m
+                  ? `${selectedVessel.length_m}m × ${selectedVessel.beam_m}m`
+                  : ''}
+                {selectedVessel.draught_m ? ` · Draught ${selectedVessel.draught_m}m` : ''}
+              </div>
+            )}
+          </div>
+
+          {/* Target GPS Location */}
+          {selectedVessel.lat !== null && selectedVessel.lon !== null && (
+            <div className="px-2.5 py-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] text-[#85858b]">Target GPS location</div>
+                <div className="text-[12px] font-mono-num text-[#ededed] truncate">
+                  {selectedVessel.lat.toFixed(5)}, {selectedVessel.lon.toFixed(5)}
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleCopyTargetGps(selectedVessel.lat!, selectedVessel.lon!)}
+                  className="h-7 px-2 rounded-[6px] bg-[#232325] hover:bg-[#2c2c2f] text-[11px] text-[#ededed] flex items-center gap-1 cursor-pointer"
+                  title="Copy coordinates"
+                >
+                  {copiedCoords ? (
+                    <Check className="w-3.5 h-3.5 text-[#4cc38a] stroke-[1.5]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 stroke-[1.5]" />
+                  )}
+                  <span>{copiedCoords ? 'Copied' : 'Copy'}</span>
+                </button>
+                <a
+                  href={`https://www.openstreetmap.org/?mlat=${selectedVessel.lat}&mlon=${selectedVessel.lon}#map=14/${selectedVessel.lat}/${selectedVessel.lon}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="h-7 px-2 rounded-[6px] bg-[#232325] hover:bg-[#2c2c2f] text-[11px] text-[#a1a1a6] hover:text-[#ededed] flex items-center"
+                  title="Open target location on OpenStreetMap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 stroke-[1.5]" />
+                </a>
+              </div>
+            </div>
+          )}
+
+          {/* Telemetry grid */}
           <div className="grid grid-cols-3 gap-2 text-[12px]">
             <div className="p-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06]">
               <div className="text-[11px] text-[#85858b]">SOG</div>
@@ -239,9 +397,10 @@ export const AisView: React.FC<AisViewProps> = ({
               </div>
             </div>
             <div className="p-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06]">
-              <div className="text-[11px] text-[#85858b]">COG</div>
+              <div className="text-[11px] text-[#85858b]">COG / HDG</div>
               <div className="font-mono-num text-[#ededed] mt-0.5">
                 {selectedVessel.cog_deg !== null ? `${selectedVessel.cog_deg}°` : '—'}
+                {selectedVessel.heading_deg !== null ? ` / ${selectedVessel.heading_deg}°` : ''}
               </div>
             </div>
             <div className="p-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06]">
@@ -256,7 +415,7 @@ export const AisView: React.FC<AisViewProps> = ({
             <div className="flex justify-between gap-2">
               <span className="text-[#85858b]">Type</span>
               <span className="text-[#ededed] truncate">
-                {selectedVessel.shiptype_text || 'Unspecified'}
+                {selectedVessel.shiptype_text || enrichment?.station_type || 'Unspecified'}
               </span>
             </div>
             <div className="flex justify-between gap-2">
@@ -339,7 +498,11 @@ export const AisView: React.FC<AisViewProps> = ({
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden relative">
       {/* Map canvas */}
-      <div className={`flex-1 min-w-0 relative bg-[#0c0d0f] ${darkOsm ? 'hk-osm-dark' : ''}`}>
+      <div
+        className={`flex-1 min-w-0 relative bg-[#0c0d0f] ${
+          activeStyle.darkCssFilter ? 'hk-osm-dark' : ''
+        }`}
+      >
         <div ref={mapElRef} className="w-full h-full" />
 
         <div className="absolute top-3 left-14 z-[500] flex items-center gap-2 md:gap-3 px-3 py-1.5 rounded-[8px] bg-[#141415]/92 border border-[#ededed]/[0.1] max-w-[calc(100%-70px)]">
@@ -370,27 +533,14 @@ export const AisView: React.FC<AisViewProps> = ({
             <span>Harbour</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setDarkOsm((d) => !d)}
-            className="h-8 px-2.5 rounded-[8px] bg-[#141415]/92 hover:bg-[#19191b] border border-[#ededed]/[0.1] flex items-center gap-1.5 text-[12px] text-[#ededed] cursor-pointer"
-          >
-            <Layers className="w-4 h-4 text-[#a1a1a6] stroke-[1.5]" />
-            <span>{darkOsm ? 'Dark OSM' : 'Light OSM'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setShowSeamarks((s) => !s)}
-            className={`h-8 px-2.5 rounded-[8px] border flex items-center gap-1.5 text-[12px] cursor-pointer ${
-              showSeamarks
-                ? 'bg-[#232325]/95 text-[#38a3b8] border-[#38a3b8]/40'
-                : 'bg-[#141415]/92 text-[#a1a1a6] border-[#ededed]/[0.1]'
-            }`}
-          >
-            <Anchor className="w-4 h-4 stroke-[1.5]" />
-            <span className="hidden sm:inline">OpenSeaMap</span>
-          </button>
+          <MapStylePicker
+            styleId={mapStyleId}
+            onChangeStyle={setMapStyleId}
+            showSeamarks={showSeamarks}
+            onToggleSeamarks={() => setShowSeamarks((s) => !s)}
+            showTrails={showTrails}
+            onToggleTrails={() => setShowTrails((t) => !t)}
+          />
 
           <div className="relative">
             <button

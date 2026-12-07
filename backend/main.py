@@ -21,6 +21,7 @@ from backend.config import (
     get_fm_networks_sorted,
     load_presets,
 )
+from backend.enrichment import enrich_aircraft, enrich_vessel
 from backend.gps_service import GpsService
 from backend.hardware_manager import HardwareManager
 from backend.radio_service import RadioService, set_bias_t_hardware
@@ -438,6 +439,20 @@ async def get_ais_snapshot() -> Dict[str, Any]:
 @app.get("/api/gps/snapshot")
 async def get_gps_snapshot() -> Dict[str, Any]:
     return gps.snapshot()
+
+
+@app.get("/api/enrich/aircraft/{icao_hex}")
+async def get_aircraft_enrichment(icao_hex: str, callsign: Optional[str] = None) -> Dict[str, Any]:
+    return await enrich_aircraft(icao_hex=icao_hex, callsign=callsign)
+
+
+@app.get("/api/enrich/vessel/{mmsi}")
+async def get_vessel_enrichment(
+    mmsi: str,
+    shipname: Optional[str] = None,
+    imo: Optional[int] = None,
+) -> Dict[str, Any]:
+    return await enrich_vessel(mmsi=mmsi, shipname=shipname, imo=imo)
 
 
 @app.websocket("/ws/status")

@@ -1,7 +1,22 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
-import { Crosshair, Layers, List, LocateFixed, Navigation, Plane, Radio, Satellite, X } from 'lucide-react';
-import { AdsbSnapshot, AircraftRecord, HardwareStatus } from '../types';
+import {
+  Check,
+  Copy,
+  Crosshair,
+  ExternalLink,
+  List,
+  LocateFixed,
+  Navigation,
+  Plane,
+  Radio,
+  Satellite,
+  X,
+} from 'lucide-react';
+import { api } from '../api';
+import { MAP_STYLES, MapStyleId, getMapStyle } from '../mapStyles';
+import { AdsbSnapshot, AircraftEnrichment, AircraftRecord, HardwareStatus } from '../types';
+import { MapStylePicker } from './MapStylePicker';
 
 interface AdsbViewProps {
   status: HardwareStatus | null;
@@ -56,19 +71,30 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
 }) => {
   const mapElRef = useRef<HTMLDivElement>(null);
   const mapRef = useRef<L.Map | null>(null);
+  const tileLayerRef = useRef<L.TileLayer | null>(null);
   const aircraftLayerRef = useRef<L.LayerGroup | null>(null);
   const trailLayerRef = useRef<L.LayerGroup | null>(null);
   const refLayerRef = useRef<L.LayerGroup | null>(null);
 
   const [selectedHex, setSelectedHex] = useState<string | null>(null);
+  const [enrichment, setEnrichment] = useState<AircraftEnrichment | null>(null);
+  const [enrichLoading, setEnrichLoading] = useState(false);
+  const [copiedCoords, setCopiedCoords] = useState(false);
+
   const [filterQuery, setFilterQuery] = useState('');
-  const [darkOsm, setDarkOsm] = useState(true);
+  const [mapStyleId, setMapStyleId] = useState<MapStyleId>(() => {
+    const saved = localStorage.getItem('hk_sdr_map_style') as MapStyleId | null;
+    return saved && MAP_STYLES.some((s) => s.id === saved) ? saved : 'dark_lowkey';
+  });
+  const [showRings, setShowRings] = useState(true);
+  const [showTrails, setShowTrails] = useState(true);
   const [locateMenuOpen, setLocateMenuOpen] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
 
   const userLat = status?.user_lat ?? 22.3193;
   const userLon = status?.user_lon ?? 114.1694;
   const isRunning = status?.mode === 'adsb' && snapshot.running;
+  const activeStyle = getMapStyle(mapStyleId);
 
   const filteredAircraft = useMemo(() => {
     const q = filterQuery.trim().toLowerCase();
@@ -86,6 +112,31 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
     return snapshot.aircraft.find((a) => a.hex === selectedHex) || null;
   }, [snapshot.aircraft, selectedHex]);
 
+  // Fetch free open-source metadata & Planespotters photo when an aircraft is selected
+  useEffect(() => {
+    if (!selectedHex) {
+      setEnrichment(null);
+      return;
+    }
+    let cancelled = false;
+    setEnrichLoading(true);
+    const callsign = selectedAircraft?.callsign ?? null;
+    api
+      .enrichAircraft(selectedHex, callsign)
+      .then((res) => {
+        if (!cancelled) setEnrichment(res);
+      })
+      .catch(() => {
+        if (!cancelled) setEnrichment(null);
+      })
+      .finally(() => {
+        if (!cancelled) setEnrichLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedHex, selectedAircraft?.callsign]);
+
   useEffect(() => {
     if (!mapElRef.current || mapRef.current) return;
 
@@ -96,10 +147,11 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       attributionControl: true,
     });
 
-    // Open, free OpenStreetMap standard tiles (no API key or commercial CDN required)
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 18,
+    const spec = getMapStyle(mapStyleId);
+    tileLayerRef.current = L.tileLayer(spec.url, {
+      attribution: spec.attribution,
+      subdomains: spec.subdomains || 'abc',
+      maxZoom: spec.maxZoom,
     }).addTo(map);
 
     refLayerRef.current = L.layerGroup().addTo(map);
@@ -116,40 +168,58 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       ro.disconnect();
       map.remove();
       mapRef.current = null;
+      tileLayerRef.current = null;
     };
   }, []);
 
-  // Render range rings & receiver home pin around current receiver location
+  // Swap tile layer dynamically when user picks a map mode
+  useEffect(() => {
+    localStorage.setItem('hk_sdr_map_style', mapStyleId);
+    const map = mapRef.current;
+    if (!map) return;
+    if (tileLayerRef.current) {
+      map.removeLayer(tileLayerRef.current);
+    }
+    const spec = getMapStyle(mapStyleId);
+    tileLayerRef.current = L.tileLayer(spec.url, {
+      attribution: spec.attribution,
+      subdomains: spec.subdomains || 'abc',
+      maxZoom: spec.maxZoom,
+    }).addTo(map);
+    tileLayerRef.current.bringToBack();
+  }, [mapStyleId]);
+
   useEffect(() => {
     const refLayer = refLayerRef.current;
     if (!refLayer) return;
     refLayer.clearLayers();
 
     const center: [number, number] = [userLat, userLon];
-    RANGE_RINGS_NM.forEach((nm) => {
-      const meters = nm * 1852;
-      L.circle(center, {
-        radius: meters,
-        color: 'rgba(56, 163, 184, 0.25)',
-        weight: 1,
-        dashArray: '4 4',
-        fill: false,
-        interactive: false,
-      }).addTo(refLayer);
+    if (showRings) {
+      RANGE_RINGS_NM.forEach((nm) => {
+        const meters = nm * 1852;
+        L.circle(center, {
+          radius: meters,
+          color: 'rgba(56, 163, 184, 0.25)',
+          weight: 1,
+          dashArray: '4 4',
+          fill: false,
+          interactive: false,
+        }).addTo(refLayer);
 
-      const labelLat = userLat + meters / 111320;
-      L.marker([labelLat, userLon], {
-        interactive: false,
-        icon: L.divIcon({
-          className: 'hk-ring-label',
-          html: `<span>${nm} nm</span>`,
-          iconSize: [44, 16],
-          iconAnchor: [22, 8],
-        }),
-      }).addTo(refLayer);
-    });
+        const labelLat = userLat + meters / 111320;
+        L.marker([labelLat, userLon], {
+          interactive: false,
+          icon: L.divIcon({
+            className: 'hk-ring-label',
+            html: `<span>${nm} nm</span>`,
+            iconSize: [44, 16],
+            iconAnchor: [22, 8],
+          }),
+        }).addTo(refLayer);
+      });
+    }
 
-    // Receiver home pin
     L.circleMarker(center, {
       radius: 5,
       color: '#4cc38a',
@@ -163,7 +233,6 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       })
       .addTo(refLayer);
 
-    // VHHH Chek Lap Kok marker
     L.circleMarker(VHHH_POS, {
       radius: 5,
       color: '#38a3b8',
@@ -177,7 +246,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
         className: 'hk-marker-tooltip',
       })
       .addTo(refLayer);
-  }, [userLat, userLon]);
+  }, [userLat, userLon, showRings]);
 
   useEffect(() => {
     const acLayer = aircraftLayerRef.current;
@@ -189,7 +258,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
 
     snapshot.aircraft.forEach((ac) => {
       const isSelected = ac.hex === selectedHex;
-      if (ac.trail.length >= 2 && (isSelected || ac.lat !== null)) {
+      if (showTrails && ac.trail.length >= 2 && (isSelected || ac.lat !== null)) {
         L.polyline(ac.trail, {
           color: isSelected ? '#38a3b8' : 'rgba(237, 237, 237, 0.22)',
           weight: isSelected ? 2 : 1,
@@ -212,7 +281,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
         marker.addTo(acLayer);
       }
     });
-  }, [snapshot.aircraft, selectedHex]);
+  }, [snapshot.aircraft, selectedHex, showTrails]);
 
   const handleSelectRow = (ac: AircraftRecord) => {
     setSelectedHex(ac.hex);
@@ -222,29 +291,128 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
     }
   };
 
+  const handleCopyTargetGps = (lat: number, lon: number) => {
+    const text = `${lat.toFixed(5)}, ${lon.toFixed(5)}`;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedCoords(true);
+    window.setTimeout(() => setCopiedCoords(false), 1800);
+  };
+
   const sidebarContent = (
     <>
       {selectedAircraft && (
-        <div className="p-4 border-b border-[#ededed]/[0.08] bg-[#19191b] shrink-0 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div>
-              <div className="text-[15px] font-medium text-[#ededed] font-mono-num">
-                {selectedAircraft.callsign || selectedAircraft.hex}
+        <div className="p-4 border-b border-[#ededed]/[0.08] bg-[#19191b] shrink-0 space-y-3 max-h-[55%] overflow-y-auto">
+          {/* Aircraft Photo Header */}
+          <div className="relative h-32 rounded-[10px] overflow-hidden bg-[#0f0f10] border border-[#ededed]/[0.08] flex items-center justify-center">
+            {enrichment?.photo_url ? (
+              <>
+                <img
+                  src={enrichment.photo_url}
+                  alt={enrichment.aircraft_type || selectedAircraft.callsign || selectedAircraft.hex}
+                  className="w-full h-full object-cover"
+                />
+                {enrichment.photo_credit && (
+                  <a
+                    href={enrichment.photo_link || '#'}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="absolute bottom-1.5 right-1.5 px-2 py-0.5 rounded-[4px] bg-[#0f0f10]/80 text-[11px] text-[#a1a1a6] hover:text-[#ededed] flex items-center gap-1"
+                  >
+                    <span>© {enrichment.photo_credit}</span>
+                    <ExternalLink className="w-3 h-3 stroke-[1.5]" />
+                  </a>
+                )}
+              </>
+            ) : (
+              <div className="flex flex-col items-center gap-1.5 text-[#85858b]">
+                <Plane className="w-6 h-6 stroke-[1.5]" />
+                <span className="text-[11px]">
+                  {enrichLoading ? 'Looking up airframe...' : 'No photo indexed'}
+                </span>
               </div>
-              <div className="text-[12px] font-mono-num text-[#85858b]">
-                ICAO {selectedAircraft.hex}
-                {selectedAircraft.squawk ? ` · Squawk ${selectedAircraft.squawk}` : ''}
-              </div>
-            </div>
+            )}
+
             <button
               type="button"
               onClick={() => setSelectedHex(null)}
-              className="text-[12px] text-[#a1a1a6] hover:text-[#ededed] px-2 py-1 rounded-[6px] bg-[#232325] cursor-pointer"
+              className="absolute top-2 right-2 w-7 h-7 rounded-[6px] bg-[#0f0f10]/80 hover:bg-[#232325] text-[#ededed] flex items-center justify-center cursor-pointer"
+              aria-label="Close aircraft inspector"
             >
-              Clear
+              <X className="w-4 h-4 stroke-[1.5]" />
             </button>
           </div>
 
+          {/* Identity & Route */}
+          <div>
+            <div className="flex items-center justify-between gap-2">
+              <div className="text-[15px] font-medium text-[#ededed] font-mono-num">
+                {selectedAircraft.callsign || selectedAircraft.hex}
+              </div>
+              {enrichment?.registration && (
+                <span className="px-2 py-0.5 rounded-[4px] bg-[#232325] border border-[#ededed]/[0.1] text-[12px] font-mono-num text-[#38a3b8]">
+                  {enrichment.registration}
+                </span>
+              )}
+            </div>
+
+            <div className="text-[12px] text-[#a1a1a6] mt-0.5">
+              {enrichment?.operator ? `${enrichment.operator} · ` : ''}
+              {enrichment?.aircraft_type ||
+                (enrichment?.icao_type ? `Type ${enrichment.icao_type}` : enrichment?.country || `ICAO ${selectedAircraft.hex}`)}
+            </div>
+
+            {enrichment?.route && (
+              <div className="mt-2 px-2.5 py-1.5 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06] flex items-center justify-between text-[12px]">
+                <span className="font-mono-num font-medium text-[#ededed]">
+                  {enrichment.route.origin_iata || '—'}
+                </span>
+                <span className="text-[#85858b] truncate px-2">
+                  {enrichment.route.origin_city || ''} → {enrichment.route.dest_city || ''}
+                </span>
+                <span className="font-mono-num font-medium text-[#ededed]">
+                  {enrichment.route.dest_iata || '—'}
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Target GPS Location */}
+          {selectedAircraft.lat !== null && selectedAircraft.lon !== null && (
+            <div className="px-2.5 py-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06] flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="text-[11px] text-[#85858b]">Target GPS location</div>
+                <div className="text-[12px] font-mono-num text-[#ededed] truncate">
+                  {selectedAircraft.lat.toFixed(5)}, {selectedAircraft.lon.toFixed(5)}
+                </div>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => handleCopyTargetGps(selectedAircraft.lat!, selectedAircraft.lon!)}
+                  className="h-7 px-2 rounded-[6px] bg-[#232325] hover:bg-[#2c2c2f] text-[11px] text-[#ededed] flex items-center gap-1 cursor-pointer"
+                  title="Copy coordinates"
+                >
+                  {copiedCoords ? (
+                    <Check className="w-3.5 h-3.5 text-[#4cc38a] stroke-[1.5]" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5 stroke-[1.5]" />
+                  )}
+                  <span>{copiedCoords ? 'Copied' : 'Copy'}</span>
+                </button>
+                <a
+                  href={`https://www.openstreetmap.org/?mlat=${selectedAircraft.lat}&mlon=${selectedAircraft.lon}#map=12/${selectedAircraft.lat}/${selectedAircraft.lon}`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="h-7 px-2 rounded-[6px] bg-[#232325] hover:bg-[#2c2c2f] text-[11px] text-[#a1a1a6] hover:text-[#ededed] flex items-center"
+                  title="Open target location on OpenStreetMap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5 stroke-[1.5]" />
+                </a>
+              </div>
+            </div>
+          )}
+
+          {/* Telemetry grid */}
           <div className="grid grid-cols-3 gap-2 text-[12px]">
             <div className="p-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06]">
               <div className="text-[11px] text-[#85858b]">Altitude</div>
@@ -289,11 +457,17 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
               </div>
             </div>
             <div className="p-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06]">
-              <div className="text-[11px] text-[#85858b]">Signal</div>
-              <div className="font-mono-num text-[#ededed] mt-0.5">
-                {selectedAircraft.rssi_dbfs !== null ? `${selectedAircraft.rssi_dbfs} dBFS` : '—'}
+              <div className="text-[11px] text-[#85858b]">Squawk / RSSI</div>
+              <div className="font-mono-num text-[#ededed] mt-0.5 truncate">
+                {selectedAircraft.squawk || '—'} ·{' '}
+                {selectedAircraft.rssi_dbfs !== null ? `${selectedAircraft.rssi_dbfs}` : '—'}
               </div>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between text-[11px] font-mono-num text-[#85858b]">
+            <span>ICAO {selectedAircraft.hex}</span>
+            <span>{enrichment?.country || 'Unknown'}</span>
           </div>
         </div>
       )}
@@ -362,7 +536,11 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
   return (
     <div className="flex-1 min-h-0 flex overflow-hidden relative">
       {/* Map canvas */}
-      <div className={`flex-1 min-w-0 relative bg-[#0c0d0f] ${darkOsm ? 'hk-osm-dark' : ''}`}>
+      <div
+        className={`flex-1 min-w-0 relative bg-[#0c0d0f] ${
+          activeStyle.darkCssFilter ? 'hk-osm-dark' : ''
+        }`}
+      >
         <div ref={mapElRef} className="w-full h-full" />
 
         {/* Quiet telemetry overlay */}
@@ -383,7 +561,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           </span>
         </div>
 
-        {/* Bottom-left map actions: Center, OSM theme, Locate me */}
+        {/* Bottom-left map actions: Center, Map style popup, Locate me */}
         <div className="absolute bottom-4 left-3 z-[500] flex flex-wrap items-center gap-2">
           <button
             type="button"
@@ -394,15 +572,14 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
             <span>Center</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => setDarkOsm((d) => !d)}
-            className="h-8 px-2.5 rounded-[8px] bg-[#141415]/92 hover:bg-[#19191b] border border-[#ededed]/[0.1] flex items-center gap-1.5 text-[12px] text-[#ededed] cursor-pointer"
-            title="Toggle OpenStreetMap dark/light rendering"
-          >
-            <Layers className="w-4 h-4 text-[#a1a1a6] stroke-[1.5]" />
-            <span>{darkOsm ? 'Dark OSM' : 'Light OSM'}</span>
-          </button>
+          <MapStylePicker
+            styleId={mapStyleId}
+            onChangeStyle={setMapStyleId}
+            showRings={showRings}
+            onToggleRings={() => setShowRings((r) => !r)}
+            showTrails={showTrails}
+            onToggleTrails={() => setShowTrails((t) => !t)}
+          />
 
           <div className="relative">
             <button
@@ -450,7 +627,6 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           </div>
         </div>
 
-        {/* Mobile sidebar drawer toggle */}
         <button
           type="button"
           onClick={() => setMobileDrawerOpen(true)}

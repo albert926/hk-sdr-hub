@@ -195,6 +195,7 @@ class AisService:
             mmsi,
             {
                 "mmsi": mmsi,
+                "imo": None,
                 "shipname": None,
                 "callsign": None,
                 "shiptype": None,
@@ -202,6 +203,10 @@ class AisService:
                 "vessel_class": "other",
                 "destination": None,
                 "status_text": None,
+                "eta": None,
+                "draught_m": None,
+                "length_m": None,
+                "beam_m": None,
                 "lat": None,
                 "lon": None,
                 "sog_kt": None,
@@ -225,10 +230,25 @@ class AisService:
             ("destination", "destination"),
             ("status_text", "status_text"),
             ("channel", "channel"),
+            ("eta", "eta"),
         ):
             val = msg.get(src)
             if isinstance(val, str) and val.strip():
                 existing[dst] = val.strip()
+
+        if isinstance(msg.get("imo"), int) and msg["imo"] > 0:
+            existing["imo"] = msg["imo"]
+        if isinstance(msg.get("draught"), (int, float)) and float(msg["draught"]) > 0:
+            existing["draught_m"] = round(float(msg["draught"]), 1)
+
+        bow = msg.get("to_bow")
+        stern = msg.get("to_stern")
+        if isinstance(bow, int) and isinstance(stern, int) and (bow + stern) > 0:
+            existing["length_m"] = bow + stern
+        port = msg.get("to_port")
+        starboard = msg.get("to_starboard")
+        if isinstance(port, int) and isinstance(starboard, int) and (port + starboard) > 0:
+            existing["beam_m"] = port + starboard
 
         if isinstance(msg.get("shiptype"), int):
             existing["shiptype"] = msg["shiptype"]

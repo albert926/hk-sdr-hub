@@ -14,6 +14,7 @@ from backend.config import (
     get_fm_networks_sorted,
     load_presets,
 )
+from backend.enrichment import decode_icao_country, decode_mmsi_info
 from backend.gps_service import GPS_SAMPLE_RATE, acquire_gps_prns, sample_ca_code_2048
 from backend.main import app
 from backend.radio_service import IqDspEngine, build_rtl_sdr_iq_args
@@ -147,9 +148,16 @@ def test_adsb_and_ais_parsers() -> None:
     ais.ingest_ais_json(
         {
             "mmsi": 477123400,
+            "imo": 9474060,
             "shipname": "STAR FERRY",
             "shiptype": 60,
             "shiptype_text": "Passenger",
+            "to_bow": 15,
+            "to_stern": 15,
+            "to_port": 4,
+            "to_starboard": 4,
+            "draught": 2.8,
+            "eta": "12-07T18:30Z",
             "lat": 22.291,
             "lon": 114.169,
             "speed": 11.4,
@@ -162,7 +170,20 @@ def test_adsb_and_ais_parsers() -> None:
     )
     ais_snap = ais.snapshot()
     assert ais_snap["vessel_count"] == 1
-    assert ais_snap["vessels"][0]["shipname"] == "STAR FERRY"
+    ship = ais_snap["vessels"][0]
+    assert ship["shipname"] == "STAR FERRY"
+    assert ship["imo"] == 9474060
+    assert ship["length_m"] == 30
+    assert ship["beam_m"] == 8
+    assert ship["draught_m"] == 2.8
+
+
+def test_offline_icao_and_mmsi_decoders() -> None:
+    assert "China / Hong Kong" in decode_icao_country("780A1B")
+    assert decode_icao_country("A12345") == "United States"
+    assert decode_mmsi_info("477995700") == ("Hong Kong SAR", "Vessel")
+    assert decode_mmsi_info("412123456") == ("China", "Vessel")
+    assert decode_mmsi_info("004771000") == ("Hong Kong SAR", "Coast / VTS Base Station")
 
 
 def test_api_location_eco_and_biast_guard() -> None:

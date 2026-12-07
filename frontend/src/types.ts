@@ -135,6 +135,7 @@ export interface AdsbSnapshot {
 
 export interface VesselRecord {
   mmsi: string;
+  imo?: number | null;
   shipname: string | null;
   callsign: string | null;
   shiptype: number | null;
@@ -142,6 +143,10 @@ export interface VesselRecord {
   vessel_class: 'passenger' | 'cargo' | 'tanker' | 'tug_pilot' | 'hsc' | 'fishing' | 'pleasure' | 'other';
   destination: string | null;
   status_text: string | null;
+  eta?: string | null;
+  draught_m?: number | null;
+  length_m?: number | null;
+  beam_m?: number | null;
   lat: number | null;
   lon: number | null;
   sog_kt: number | null;
@@ -153,6 +158,39 @@ export interface VesselRecord {
   msg_count: number;
   age_s: number;
   trail: [number, number][];
+}
+
+export interface AircraftEnrichment {
+  hex: string;
+  country: string;
+  registration: string | null;
+  manufacturer: string | null;
+  aircraft_type: string | null;
+  icao_type: string | null;
+  operator: string | null;
+  route: {
+    origin_iata: string | null;
+    origin_name: string | null;
+    origin_city: string | null;
+    dest_iata: string | null;
+    dest_name: string | null;
+    dest_city: string | null;
+  } | null;
+  photo_url: string | null;
+  photo_credit: string | null;
+  photo_link: string | null;
+  source: string;
+}
+
+export interface VesselEnrichment {
+  mmsi: string;
+  imo: number | null;
+  flag_country: string;
+  station_type: string;
+  photo_url: string | null;
+  photo_credit: string | null;
+  photo_link: string | null;
+  source: string;
 }
 
 export interface AisSnapshot {
