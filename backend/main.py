@@ -472,6 +472,10 @@ async def ws_status(websocket: WebSocket) -> None:
     try:
         hw.refresh_probe()
         await websocket.send_text(json.dumps(hw.snapshot()))
+        try:
+            await hw.notify()
+        except Exception:
+            pass
         while True:
             snap = await queue.get()
             await websocket.send_text(json.dumps(snap))
@@ -479,6 +483,10 @@ async def ws_status(websocket: WebSocket) -> None:
         pass
     finally:
         hw.unsubscribe(on_status)
+        try:
+            await hw.notify()
+        except Exception:
+            pass
 
 
 @app.websocket("/ws/adsb")

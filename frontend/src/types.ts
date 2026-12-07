@@ -45,6 +45,7 @@ export interface HardwareStatus {
   released_for_sdrpp: boolean;
   driver_v4l_verified: boolean;
   platform?: string;
+  connected_clients?: number;
   antenna_coach: AntennaCoachProfile;
 }
 

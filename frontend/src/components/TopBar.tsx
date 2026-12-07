@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  Layers,
   Leaf,
   Plane,
   Power,
@@ -10,6 +11,7 @@ import {
   Ship,
   SlidersHorizontal,
   Smartphone,
+  Users,
   Zap,
 } from 'lucide-react';
 import { AppMode, HardwareStatus } from '../types';
@@ -46,7 +48,6 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleEcoMode,
   onRetry,
 }) => {
-  const isClient = userRole === 'client';
   const [biasPopoverOpen, setBiasPopoverOpen] = useState(false);
   const [biasSaving, setBiasSaving] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -156,19 +157,29 @@ export const TopBar: React.FC<TopBarProps> = ({
             <button
               type="button"
               onClick={onSwitchRole}
-              title="Switch between Hoster and Client"
+              title="Switch between Hoster, Client, and Host + Client"
               className={`h-7 px-2 rounded-[7px] flex items-center gap-1.5 text-[11px] font-medium border transition-colors duration-150 cursor-pointer whitespace-nowrap ${
-                isClient
+                userRole === 'client'
                   ? 'bg-[#4cc38a]/12 text-[#4cc38a] border-[#4cc38a]/35 hover:bg-[#4cc38a]/20'
-                  : 'bg-[#38a3b8]/12 text-[#38a3b8] border-[#38a3b8]/35 hover:bg-[#38a3b8]/20'
+                  : userRole === 'both'
+                    ? 'bg-[#a78bfa]/12 text-[#a78bfa] border-[#a78bfa]/35 hover:bg-[#a78bfa]/20'
+                    : 'bg-[#38a3b8]/12 text-[#38a3b8] border-[#38a3b8]/35 hover:bg-[#38a3b8]/20'
               }`}
             >
-              {isClient ? (
+              {userRole === 'client' ? (
                 <Smartphone className="w-3.5 h-3.5 stroke-[1.6]" />
+              ) : userRole === 'both' ? (
+                <Layers className="w-3.5 h-3.5 stroke-[1.6]" />
               ) : (
                 <Server className="w-3.5 h-3.5 stroke-[1.6]" />
               )}
-              <span>{isClient ? 'Client' : 'Hoster'}</span>
+              <span>
+                {userRole === 'client'
+                  ? 'Client'
+                  : userRole === 'both'
+                    ? 'Host + Client'
+                    : 'Hoster'}
+              </span>
             </button>
           )}
 
@@ -225,6 +236,15 @@ export const TopBar: React.FC<TopBarProps> = ({
             <span className="hidden lg:inline text-[12px] text-[#85858b] font-mono-num border-l border-[#ededed]/[0.08] pl-2">
               {sampleRateLabel}
             </span>
+            {typeof status?.connected_clients === 'number' && (
+              <span
+                className="hidden xl:inline-flex items-center gap-1 text-[12px] text-[#a1a1a6] font-mono-num border-l border-[#ededed]/[0.08] pl-2"
+                title="Connected WebSocket viewers/controllers"
+              >
+                <Users className="w-3.5 h-3.5 text-[#85858b]" />
+                {status.connected_clients}
+              </span>
+            )}
           </div>
 
           {/* Gain slider (desktop/tablet) */}

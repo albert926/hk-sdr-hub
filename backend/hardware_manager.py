@@ -188,6 +188,7 @@ class HardwareManager:
             "released_for_sdrpp": self.released_for_sdrpp,
             "driver_v4l_verified": self._driver_v4l_verified,
             "platform": "macos" if IS_MACOS else "linux",
+            "connected_clients": len(self._listeners),
             "antenna_coach": get_antenna_coach(self.mode, coach_freq),
         }
 

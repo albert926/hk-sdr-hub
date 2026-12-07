@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Plane, Radio, Satellite, Ship } from 'lucide-react';
-import { api, wsUrl } from './api';
+import { api, setApiBaseUrl, wsUrl } from './api';
 import { PcmStreamPlayer } from './audioPlayer';
 import { AdsbView } from './components/AdsbView';
 import { AisView } from './components/AisView';
 import { AntennaCoach } from './components/AntennaCoach';
 import { GpsView } from './components/GpsView';
+import { HostConsoleView } from './components/HostConsoleView';
 import { RadioView } from './components/RadioView';
 import { RoleStarterModal, UserRole } from './components/RoleStarterModal';
 import { TopBar } from './components/TopBar';
@@ -64,6 +65,7 @@ const EMPTY_AUDIO_META: AudioMeta = {
 
 export const App: React.FC = () => {
   const [userRole, setUserRole] = useState<UserRole | null>(null);
+  const [hostBaseUrl, setHostBaseUrl] = useState<string>('');
   const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps'>('adsb');
   const [status, setStatus] = useState<HardwareStatus | null>(null);
   const [channels, setChannels] = useState<PresetChannel[]>([]);
@@ -123,7 +125,7 @@ export const App: React.FC = () => {
         setAntennaProfiles(p.antenna_profiles || {});
       })
       .catch(() => {});
-  }, []);
+  }, [hostBaseUrl]);
 
   useEffect(() => {
     let alive = true;
@@ -164,7 +166,7 @@ export const App: React.FC = () => {
       alive = false;
       sockets.forEach((ws) => ws.close());
     };
-  }, []);
+  }, [hostBaseUrl]);
 
   useEffect(() => {
     const player = playerRef.current;
@@ -388,9 +390,18 @@ export const App: React.FC = () => {
       {userRole === null && (
         <RoleStarterModal
           status={status}
-          onSelectRole={(role) => {
+          initialHostUrl={hostBaseUrl}
+          onSelectRole={(role, customHostUrl) => {
+            const normalized = setApiBaseUrl(customHostUrl || '');
+            setHostBaseUrl(normalized);
             setUserRole(role);
-            if (status?.mode === 'adsb' || status?.mode === 'ais' || status?.mode === 'radio' || status?.mode === 'gps') {
+            if (
+              role !== 'host' &&
+              (status?.mode === 'adsb' ||
+                status?.mode === 'ais' ||
+                status?.mode === 'radio' ||
+                status?.mode === 'gps')
+            ) {
               setViewMode(status.mode);
               if (status.mode === 'radio') {
                 void playerRef.current?.ensureAudioReady();
@@ -409,7 +420,12 @@ export const App: React.FC = () => {
         gainDraft={gainDraft}
         onGainDraftChange={setGainDraft}
         onGainCommit={handleGainCommit}
-        onSelectMode={handleSelectMode}
+        onSelectMode={(mode) => {
+          if (userRole === 'host') {
+            setUserRole('both');
+          }
+          void handleSelectMode(mode);
+        }}
         onReleaseDongle={handleReleaseDongle}
         onToggleBiasT={handleToggleBiasT}
         onToggleEcoMode={handleToggleEcoMode}
@@ -417,98 +433,113 @@ export const App: React.FC = () => {
       />
 
       <main className="flex-1 min-h-0 flex overflow-hidden">
-        <div key={viewMode} className="flex-1 min-w-0 flex min-h-0 hk-view-enter">
-          {viewMode === 'adsb' && (
-            <AdsbView
+        {userRole === 'host' ? (
+          <div key="host-console" className="flex-1 min-w-0 flex min-h-0 hk-view-enter">
+            <HostConsoleView
               status={status}
-              snapshot={adsbSnap}
-              onStartAdsb={() => void handleSelectMode('adsb')}
-              onLocateDevice={handleLocateDevice}
-              onLocateV4lGps={() => void handleLocateV4lGps()}
-              gpsBusy={gpsBusy}
-              gpsNotice={gpsNotice}
-              coachNode={coachNode}
-            />
-          )}
-          {viewMode === 'ais' && (
-            <AisView
-              status={status}
-              snapshot={aisSnap}
-              onStartAis={() => void handleSelectMode('ais')}
-              onLocateDevice={handleLocateDevice}
-              onLocateV4lGps={() => void handleLocateV4lGps()}
-              gpsBusy={gpsBusy}
-              gpsNotice={gpsNotice}
-              coachNode={coachNode}
-            />
-          )}
-          {viewMode === 'radio' && (
-            <RadioView
-              status={status}
-              channels={channels}
-              fmNetworks={fmNetworks}
-              scanningFm={scanningFm}
-              onScanFmBand={() => void handleScanFmBand()}
-              waterfallFrame={waterfallFrame}
-              audioMeta={audioMeta}
-              audioConnected={audioConnected}
-              needsAudioGesture={needsAudioGesture}
-              volume={volume}
-              muted={muted}
-              onVolumeChange={(v) => {
-                setVolume(v);
-                playerRef.current?.setVolume(v);
-              }}
-              onToggleMute={() => {
-                const next = !muted;
-                setMuted(next);
-                playerRef.current?.setMuted(next);
-              }}
-              onUnlockAudio={() => {
-                void playerRef.current?.ensureAudioReady();
-              }}
-              onTune={handleTuneRadio}
-              onSquelchCommit={handleSquelchCommit}
-              onJumpToMode={(m) => void handleSelectMode(m)}
+              hostBaseUrl={hostBaseUrl}
+              onSwitchToBoth={() => setUserRole('both')}
               onReleaseDongle={handleReleaseDongle}
+              onToggleEcoMode={handleToggleEcoMode}
               coachNode={coachNode}
             />
-          )}
-          {viewMode === 'gps' && (
-            <GpsView
-              status={status}
-              gps={gpsSnap}
-              scanning={gpsBusy || gpsSnap.scanning}
-              onStartGpsScan={() => void handleSelectMode('gps')}
-              onUseBrowserLocation={handleLocateDevice}
-              coachNode={coachNode}
-            />
-          )}
-        </div>
+          </div>
+        ) : (
+          <div key={viewMode} className="flex-1 min-w-0 flex min-h-0 hk-view-enter">
+            {viewMode === 'adsb' && (
+              <AdsbView
+                status={status}
+                snapshot={adsbSnap}
+                onStartAdsb={() => void handleSelectMode('adsb')}
+                onLocateDevice={handleLocateDevice}
+                onLocateV4lGps={() => void handleLocateV4lGps()}
+                gpsBusy={gpsBusy}
+                gpsNotice={gpsNotice}
+                coachNode={coachNode}
+              />
+            )}
+            {viewMode === 'ais' && (
+              <AisView
+                status={status}
+                snapshot={aisSnap}
+                onStartAis={() => void handleSelectMode('ais')}
+                onLocateDevice={handleLocateDevice}
+                onLocateV4lGps={() => void handleLocateV4lGps()}
+                gpsBusy={gpsBusy}
+                gpsNotice={gpsNotice}
+                coachNode={coachNode}
+              />
+            )}
+            {viewMode === 'radio' && (
+              <RadioView
+                status={status}
+                channels={channels}
+                fmNetworks={fmNetworks}
+                scanningFm={scanningFm}
+                onScanFmBand={() => void handleScanFmBand()}
+                waterfallFrame={waterfallFrame}
+                audioMeta={audioMeta}
+                audioConnected={audioConnected}
+                needsAudioGesture={needsAudioGesture}
+                volume={volume}
+                muted={muted}
+                onVolumeChange={(v) => {
+                  setVolume(v);
+                  playerRef.current?.setVolume(v);
+                }}
+                onToggleMute={() => {
+                  const next = !muted;
+                  setMuted(next);
+                  playerRef.current?.setMuted(next);
+                }}
+                onUnlockAudio={() => {
+                  void playerRef.current?.ensureAudioReady();
+                }}
+                onTune={handleTuneRadio}
+                onSquelchCommit={handleSquelchCommit}
+                onJumpToMode={(m) => void handleSelectMode(m)}
+                onReleaseDongle={handleReleaseDongle}
+                coachNode={coachNode}
+              />
+            )}
+            {viewMode === 'gps' && (
+              <GpsView
+                status={status}
+                gps={gpsSnap}
+                scanning={gpsBusy || gpsSnap.scanning}
+                onStartGpsScan={() => void handleSelectMode('gps')}
+                onUseBrowserLocation={handleLocateDevice}
+                coachNode={coachNode}
+              />
+            )}
+          </div>
+        )}
       </main>
 
       {/* Mobile bottom mode switcher */}
-      <nav
-        aria-label="Mobile receiver navigation"
-        className="md:hidden shrink-0 min-h-14 pb-[env(safe-area-inset-bottom)] bg-[#141415] border-t border-[#ededed]/[0.08] grid grid-cols-4"
-      >
-        {mobileTabs.map(({ id, label, Icon }) => {
-          const selected = viewMode === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              onClick={() => void handleSelectMode(id)}
-              className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium cursor-pointer ${
-                selected ? 'text-[#38a3b8]' : 'text-[#85858b]'
-              }`}
-            >
-              <Icon className="w-4 h-4 stroke-[1.5]" />
-              <span>{label}</span>
-            </button>
-          );
-        })}
-      </nav>
+      {userRole !== 'host' && (
+        <nav
+          aria-label="Mobile receiver navigation"
+          className="md:hidden shrink-0 min-h-14 pb-[env(safe-area-inset-bottom)] bg-[#141415] border-t border-[#ededed]/[0.08] grid grid-cols-4"
+        >
+          {mobileTabs.map(({ id, label, Icon }) => {
+            const selected = viewMode === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => void handleSelectMode(id)}
+                className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium cursor-pointer ${
+                  selected ? 'text-[#38a3b8]' : 'text-[#85858b]'
+                }`}
+              >
+                <Icon className="w-4 h-4 stroke-[1.5]" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </nav>
+      )}
     </div>
   );
 };

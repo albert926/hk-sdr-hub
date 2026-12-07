@@ -7,8 +7,25 @@ import {
   VesselEnrichment,
 } from './types';
 
+let apiBaseUrl = '';
+
+export function setApiBaseUrl(url: string): string {
+  const trimmed = url.trim().replace(/\/+$/, '');
+  if (!trimmed) {
+    apiBaseUrl = '';
+    return apiBaseUrl;
+  }
+  const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `http://${trimmed}`;
+  apiBaseUrl = normalized;
+  return apiBaseUrl;
+}
+
+export function getApiBaseUrl(): string {
+  return apiBaseUrl;
+}
+
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(url, {
+  const res = await fetch(`${apiBaseUrl}${url}`, {
     headers: { 'Content-Type': 'application/json' },
     ...options,
   });
@@ -98,6 +115,15 @@ export const api = {
 };
 
 export function wsUrl(path: string): string {
+  if (apiBaseUrl) {
+    try {
+      const target = new URL(apiBaseUrl);
+      const proto = target.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${target.host}${path}`;
+    } catch {
+      // fall back to window.location
+    }
+  }
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   return `${proto}//${window.location.host}${path}`;
 }
