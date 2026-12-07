@@ -21,7 +21,7 @@ After=network-online.target
 Type=simple
 User=${RUN_USER}
 WorkingDirectory=${REPO}
-ExecStart=${REPO}/.venv/bin/uvicorn backend.relay_server:app --host 127.0.0.1 --port 8090
+ExecStart=${REPO}/.venv/bin/uvicorn backend.relay_server:app --host 0.0.0.0 --port 8090
 Restart=always
 RestartSec=2
 
@@ -37,7 +37,7 @@ systemctl restart hk-sdr-relay
 echo "==> [2/3] Pointing sdr.alberttalkstech.com Apache vhosts to local relay 127.0.0.1:8090..."
 for f in /etc/apache2/sites-available/sdr-hk-hub.conf /etc/apache2/sites-available/sdr-hk-hub-le-ssl.conf; do
   if [[ -f "$f" ]]; then
-    sed -i -E "s|(http|ws)://[0-9a-zA-Z._-]+:[0-9]+|\1://127.0.0.1:8090|g" "$f"
+    sed -i -E "s#(http|ws)://[0-9a-zA-Z._-]+:[0-9]+#\1://127.0.0.1:8090#g" "$f"
   fi
 done
 
