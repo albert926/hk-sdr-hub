@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Plane, Radio, Satellite, Ship } from 'lucide-react';
-import { api, clearHostToken, setUnauthorizedHandler, wsUrl } from './api';
+import { api, wsUrl } from './api';
 import { PcmStreamPlayer } from './audioPlayer';
 import { AdsbView } from './components/AdsbView';
 import { AisView } from './components/AisView';
@@ -64,8 +64,6 @@ const EMPTY_AUDIO_META: AudioMeta = {
 
 export const App: React.FC = () => {
   const [userRole, setUserRole] = useState<UserRole | null>(null);
-  const [authNotice, setAuthNotice] = useState<string | null>(null);
-  const [activeHostSessions, setActiveHostSessions] = useState<number>(1);
   const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps'>('adsb');
   const [status, setStatus] = useState<HardwareStatus | null>(null);
   const [channels, setChannels] = useState<PresetChannel[]>([]);
@@ -90,14 +88,6 @@ export const App: React.FC = () => {
   const [muted, setMuted] = useState(false);
 
   const playerRef = useRef<PcmStreamPlayer | null>(null);
-
-  useEffect(() => {
-    setUnauthorizedHandler(() => {
-      setUserRole(null);
-      setAuthNotice('Hoster session expired or kicked — enter Master Password to regain control.');
-    });
-    return () => setUnauthorizedHandler(null);
-  }, []);
 
   useEffect(() => {
     const player = new PcmStreamPlayer(
@@ -191,12 +181,6 @@ export const App: React.FC = () => {
   const handleSelectMode = useCallback(
     async (mode: 'adsb' | 'ais' | 'radio' | 'gps') => {
       setViewMode(mode);
-      if (userRole === 'client') {
-        if (mode === 'radio') {
-          await playerRef.current?.ensureAudioReady();
-        }
-        return;
-      }
       setBusyMode(mode);
       try {
         if (mode === 'adsb') {
@@ -235,7 +219,6 @@ export const App: React.FC = () => {
       }
     },
     [
-      userRole,
       status?.active_freq_hz,
       status?.radio_mode,
       status?.bandwidth_hz,
@@ -258,7 +241,6 @@ export const App: React.FC = () => {
   }, [handleSelectMode]);
 
   const handleGainCommit = async (gainDb: number) => {
-    if (userRole === 'client') return;
     try {
       const next = await api.updateSettings({ gain_db: gainDb });
       setStatus(next);
@@ -268,7 +250,6 @@ export const App: React.FC = () => {
   };
 
   const handleSquelchCommit = async (squelchDb: number) => {
-    if (userRole === 'client') return;
     try {
       const next = await api.updateSettings({ squelch_db: squelchDb });
       setStatus(next);
@@ -278,7 +259,6 @@ export const App: React.FC = () => {
   };
 
   const handleToggleBiasT = async (enable: boolean) => {
-    if (userRole === 'client') return;
     const next = await api.updateSettings({
       bias_t: enable,
       confirm_bias_t: enable,
@@ -287,13 +267,11 @@ export const App: React.FC = () => {
   };
 
   const handleToggleEcoMode = async (enable: boolean) => {
-    if (userRole === 'client') return;
     const next = await api.updateSettings({ eco_mode: enable });
     setStatus(next);
   };
 
   const handleReleaseDongle = async () => {
-    if (userRole === 'client') return;
     const next = await api.releaseDongle();
     setStatus(next);
   };
@@ -308,7 +286,6 @@ export const App: React.FC = () => {
   }) => {
     setViewMode('radio');
     await playerRef.current?.ensureAudioReady();
-    if (userRole === 'client') return;
     try {
       const next = await api.tuneRadio(params);
       setStatus(next);
@@ -319,7 +296,6 @@ export const App: React.FC = () => {
   };
 
   const handleScanFmBand = async () => {
-    if (userRole === 'client') return;
     setScanningFm(true);
     try {
       const res = await api.scanFmBand();
@@ -337,13 +313,6 @@ export const App: React.FC = () => {
     }
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
-        if (userRole === 'client') {
-          setGpsNotice(
-            `Client GPS: ${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)} (read-only view)`
-          );
-          window.setTimeout(() => setGpsNotice(null), 4000);
-          return;
-        }
         try {
           const res = await api.setLocation(pos.coords.latitude, pos.coords.longitude, 'device_gps');
           setStatus(res.status);
@@ -364,28 +333,7 @@ export const App: React.FC = () => {
     );
   };
 
-  const handleKickOtherHosts = async () => {
-    if (userRole !== 'host') return;
-    try {
-      const res = await api.kickOtherHosts();
-      setActiveHostSessions(res.active_host_sessions);
-      setGpsNotice(
-        res.kicked > 0
-          ? `Kicked ${res.kicked} other Hoster session(s).`
-          : 'No other Hoster sessions active.'
-      );
-      window.setTimeout(() => setGpsNotice(null), 4000);
-    } catch {
-      // handled by unauthorizedHandler if kicked
-    }
-  };
-
   const handleLocateV4lGps = async () => {
-    if (userRole === 'client') {
-      setGpsNotice('Client mode: ask the Hoster to run a V4L 1575 MHz GPS scan.');
-      window.setTimeout(() => setGpsNotice(null), 4000);
-      return;
-    }
     setGpsBusy(true);
     setGpsNotice('Pausing map briefly to scan 1575.42 MHz GPS L1...');
     try {
@@ -440,20 +388,11 @@ export const App: React.FC = () => {
       {userRole === null && (
         <RoleStarterModal
           status={status}
-          authNotice={authNotice}
-          onHostAuthenticated={(count) => {
-            setAuthNotice(null);
-            setActiveHostSessions(count);
-          }}
           onSelectRole={(role) => {
-            if (role === 'client') {
-              clearHostToken();
-              setAuthNotice(null);
-            }
             setUserRole(role);
             if (status?.mode === 'adsb' || status?.mode === 'ais' || status?.mode === 'radio' || status?.mode === 'gps') {
               setViewMode(status.mode);
-              if (role === 'client' && status.mode === 'radio') {
+              if (status.mode === 'radio') {
                 void playerRef.current?.ensureAudioReady();
               }
             }
@@ -466,12 +405,7 @@ export const App: React.FC = () => {
         viewMode={viewMode}
         busyMode={busyMode}
         userRole={userRole}
-        activeHostSessions={activeHostSessions}
-        onSwitchRole={() => {
-          setAuthNotice(null);
-          setUserRole(null);
-        }}
-        onKickOtherHosts={handleKickOtherHosts}
+        onSwitchRole={() => setUserRole(null)}
         gainDraft={gainDraft}
         onGainDraftChange={setGainDraft}
         onGainCommit={handleGainCommit}

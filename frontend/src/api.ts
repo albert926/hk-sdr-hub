@@ -7,44 +7,11 @@ import {
   VesselEnrichment,
 } from './types';
 
-let hostToken: string | null = null;
-let unauthorizedHandler: (() => void) | null = null;
-
-export function setHostToken(token: string | null): void {
-  hostToken = token;
-}
-
-export function getHostToken(): string | null {
-  return hostToken;
-}
-
-export function clearHostToken(): void {
-  hostToken = null;
-}
-
-export function setUnauthorizedHandler(handler: (() => void) | null): void {
-  unauthorizedHandler = handler;
-}
-
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...((options?.headers as Record<string, string> | undefined) ?? {}),
-  };
-  if (hostToken) {
-    headers.Authorization = `Bearer ${hostToken}`;
-  }
-
   const res = await fetch(url, {
+    headers: { 'Content-Type': 'application/json' },
     ...options,
-    headers,
   });
-
-  if (res.status === 401 && url !== '/api/auth/host') {
-    clearHostToken();
-    unauthorizedHandler?.();
-  }
-
   if (!res.ok) {
     let detail = `HTTP ${res.status}`;
     try {
@@ -59,26 +26,6 @@ async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getAuthStatus: () =>
-    requestJson<{ password_required: boolean; authenticated: boolean; active_host_sessions: number }>(
-      '/api/auth/status'
-    ),
-  loginHost: (password: string, kick_others = true) =>
-    requestJson<{ token: string; expires_in_sec: number; active_host_sessions: number }>(
-      '/api/auth/host',
-      {
-        method: 'POST',
-        body: JSON.stringify({ password, kick_others }),
-      }
-    ),
-  kickOtherHosts: () =>
-    requestJson<{ kicked: number; active_host_sessions: number }>('/api/auth/kick', {
-      method: 'POST',
-    }),
-  logoutHost: () =>
-    requestJson<{ ok: boolean }>('/api/auth/logout', {
-      method: 'POST',
-    }),
   getStatus: () => requestJson<HardwareStatus>('/api/status'),
   getPresets: () => requestJson<PresetsPayload>('/api/presets'),
   startAdsb: (gain_db?: number) =>

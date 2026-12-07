@@ -187,8 +187,6 @@ def test_offline_icao_and_mmsi_decoders() -> None:
 
 
 def test_api_location_eco_and_biast_guard() -> None:
-    from backend.main import host_auth
-
     client = TestClient(app)
     res = client.get("/api/status")
     assert res.status_code == 200
@@ -197,51 +195,21 @@ def test_api_location_eco_and_biast_guard() -> None:
     assert data["direct_sampling"] is False
     assert data["sample_rate_hz"] <= MAX_STABLE_SAMPLE_RATE
 
-    # Public read-only auth status check
-    auth_stat = client.get("/api/auth/status")
-    assert auth_stat.status_code == 200
-    assert auth_stat.json()["password_required"] is True
-
-    # Unauthenticated mutating calls (bots / read-only clients) must get 401
-    assert client.post("/api/hardware/settings", json={"eco_mode": True}).status_code == 401
-    assert client.post("/api/location", json={"lat": 22.39, "lon": 113.97, "source": "browser"}).status_code == 401
-    assert client.post("/api/hardware/release").status_code == 401
-
-    # Wrong password gets 401
-    bad_login = client.post("/api/auth/host", json={"password": "definitely-wrong-password"})
-    assert bad_login.status_code == 401
-
-    # Valid Master Password login issues Bearer token
-    pw = host_auth.get_master_password()
-    bot_login = client.post("/api/auth/host", json={"password": pw, "kick_others": False})
-    assert bot_login.status_code == 200
-    bot_headers = {"Authorization": f"Bearer {bot_login.json()['token']}"}
-
-    owner_login = client.post("/api/auth/host", json={"password": pw, "kick_others": False})
-    assert owner_login.status_code == 200
-    headers = {"Authorization": f"Bearer {owner_login.json()['token']}"}
-
-    # Kick other sessions revokes bot_headers while keeping owner headers active
-    kick_res = client.post("/api/auth/kick", headers=headers)
-    assert kick_res.status_code == 200
-    assert kick_res.json()["kicked"] >= 1
-    assert client.post("/api/hardware/settings", json={"eco_mode": True}, headers=bot_headers).status_code == 401
-
-    bad = client.post("/api/hardware/settings", json={"bias_t": True, "confirm_bias_t": False}, headers=headers)
+    bad = client.post("/api/hardware/settings", json={"bias_t": True, "confirm_bias_t": False})
     assert bad.status_code == 400
 
-    eco_on = client.post("/api/hardware/settings", json={"eco_mode": True}, headers=headers)
+    eco_on = client.post("/api/hardware/settings", json={"eco_mode": True})
     assert eco_on.status_code == 200
     assert eco_on.json()["eco_mode"] is True
 
-    eco_off = client.post("/api/hardware/settings", json={"eco_mode": False}, headers=headers)
+    eco_off = client.post("/api/hardware/settings", json={"eco_mode": False})
     assert eco_off.status_code == 200
     assert eco_off.json()["eco_mode"] is False
 
-    loc = client.post("/api/location", json={"lat": 22.39, "lon": 113.97, "source": "browser"}, headers=headers)
+    loc = client.post("/api/location", json={"lat": 22.39, "lon": 113.97, "source": "browser"})
     assert loc.status_code == 200
     assert loc.json()["fm_networks"][0]["transmitters"][0]["distance_km"] < 20.0
 
-    rel = client.post("/api/hardware/release", headers=headers)
+    rel = client.post("/api/hardware/release")
     assert rel.status_code == 200
     assert rel.json()["released_for_sdrpp"] is True

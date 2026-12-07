@@ -7,7 +7,7 @@ import json
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -15,7 +15,6 @@ from pydantic import BaseModel, Field
 
 from backend.adsb_service import AdsbService
 from backend.ais_service import AisService
-from backend.auth import HostAuthManager, extract_bearer_token
 from backend.config import (
     FRONTEND_DIST,
     get_antenna_coach,
@@ -56,26 +55,6 @@ class LocationRequest(BaseModel):
     lat: float = Field(ge=-90.0, le=90.0)
     lon: float = Field(ge=-180.0, le=180.0)
     source: str = Field(default="browser")
-
-
-class HostLoginRequest(BaseModel):
-    password: str = Field(default="")
-    kick_others: bool = False
-
-
-host_auth = HostAuthManager()
-host_auth.get_master_password()
-
-
-def require_host_auth(authorization: Optional[str] = Header(default=None)) -> str:
-    token = extract_bearer_token(authorization)
-    if not host_auth.verify_token(token):
-        raise HTTPException(
-            status_code=401,
-            detail="Hoster Master Password required (session missing, expired, or kicked).",
-        )
-    assert token is not None
-    return token
 
 
 hw = HardwareManager()
@@ -137,46 +116,6 @@ app.add_middleware(
 )
 
 
-@app.get("/api/auth/status")
-async def get_auth_status(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-    token = extract_bearer_token(authorization)
-    return {
-        "password_required": True,
-        "authenticated": host_auth.verify_token(token),
-        "active_host_sessions": host_auth.active_count(),
-    }
-
-
-@app.post("/api/auth/host")
-async def login_host(req: HostLoginRequest, request: Request) -> Dict[str, Any]:
-    client_ip = request.client.host if request.client else "unknown"
-    token, ttl, count = host_auth.login(
-        password=req.password,
-        client_ip=client_ip,
-        kick_others=req.kick_others,
-    )
-    return {
-        "token": token,
-        "expires_in_sec": ttl,
-        "active_host_sessions": count,
-    }
-
-
-@app.post("/api/auth/kick")
-async def kick_other_hosts(token: str = Depends(require_host_auth)) -> Dict[str, Any]:
-    kicked = host_auth.kick_others(token)
-    return {
-        "kicked": kicked,
-        "active_host_sessions": host_auth.active_count(),
-    }
-
-
-@app.post("/api/auth/logout")
-async def logout_host(authorization: Optional[str] = Header(default=None)) -> Dict[str, Any]:
-    host_auth.logout(extract_bearer_token(authorization))
-    return {"ok": True}
-
-
 @app.get("/api/status")
 async def get_status() -> Dict[str, Any]:
     hw.refresh_probe()
@@ -194,7 +133,7 @@ async def get_presets() -> Dict[str, Any]:
     return data
 
 
-@app.post("/api/location", dependencies=[Depends(require_host_auth)])
+@app.post("/api/location")
 async def set_location(req: LocationRequest) -> Dict[str, Any]:
     hw.user_lat = float(req.lat)
     hw.user_lon = float(req.lon)
@@ -208,7 +147,7 @@ async def set_location(req: LocationRequest) -> Dict[str, Any]:
     }
 
 
-@app.post("/api/mode/adsb", dependencies=[Depends(require_host_auth)])
+@app.post("/api/mode/adsb")
 async def start_adsb(req: ModeStartRequest | None = None) -> Dict[str, Any]:
     req = req or ModeStartRequest()
     async with hw.lock():
@@ -227,7 +166,7 @@ async def start_adsb(req: ModeStartRequest | None = None) -> Dict[str, Any]:
     return hw.snapshot()
 
 
-@app.post("/api/mode/ais", dependencies=[Depends(require_host_auth)])
+@app.post("/api/mode/ais")
 async def start_ais(req: ModeStartRequest | None = None) -> Dict[str, Any]:
     req = req or ModeStartRequest()
     async with hw.lock():
@@ -246,7 +185,7 @@ async def start_ais(req: ModeStartRequest | None = None) -> Dict[str, Any]:
     return hw.snapshot()
 
 
-@app.post("/api/mode/radio", dependencies=[Depends(require_host_auth)])
+@app.post("/api/mode/radio")
 async def tune_radio(req: RadioTuneRequest) -> Dict[str, Any]:
     async with hw.lock():
         coach = get_antenna_coach("radio", req.frequency_hz)
@@ -299,7 +238,7 @@ async def tune_radio(req: RadioTuneRequest) -> Dict[str, Any]:
     return hw.snapshot()
 
 
-@app.post("/api/radio/scan-fm", dependencies=[Depends(require_host_auth)])
+@app.post("/api/radio/scan-fm")
 async def scan_fm_band() -> Dict[str, Any]:
     """Scan 87.5-108 MHz with V4L to rank HK & PRD FM transmitters by live signal strength."""
     async with hw.lock():
@@ -350,7 +289,7 @@ async def scan_fm_band() -> Dict[str, Any]:
     }
 
 
-@app.post("/api/mode/gps", dependencies=[Depends(require_host_auth)])
+@app.post("/api/mode/gps")
 async def start_gps(req: ModeStartRequest | None = None) -> Dict[str, Any]:
     req = req or ModeStartRequest()
     async with hw.lock():
@@ -370,7 +309,7 @@ async def start_gps(req: ModeStartRequest | None = None) -> Dict[str, Any]:
     return {"status": hw.snapshot(), "gps": gps.snapshot()}
 
 
-@app.post("/api/gps/locate", dependencies=[Depends(require_host_auth)])
+@app.post("/api/gps/locate")
 async def temporary_gps_locate() -> Dict[str, Any]:
     """Pause ADS-B or AIS temporarily, run a V4L 1575.42 MHz GPS L1 scan, then resume."""
     async with hw.lock():
@@ -424,7 +363,7 @@ async def temporary_gps_locate() -> Dict[str, Any]:
     }
 
 
-@app.post("/api/hardware/settings", dependencies=[Depends(require_host_auth)])
+@app.post("/api/hardware/settings")
 async def update_hardware_settings(req: HardwareSettingsRequest) -> Dict[str, Any]:
     async with hw.lock():
         if req.bias_t is True and not req.confirm_bias_t:
@@ -480,7 +419,7 @@ async def update_hardware_settings(req: HardwareSettingsRequest) -> Dict[str, An
     return hw.snapshot()
 
 
-@app.post("/api/hardware/release", dependencies=[Depends(require_host_auth)])
+@app.post("/api/hardware/release")
 async def release_dongle() -> Dict[str, Any]:
     set_bias_t_hardware(False)
     hw.bias_t = False
