@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   ArrowUpRight,
@@ -116,6 +116,76 @@ export const RadioView: React.FC<RadioViewProps> = ({
   const [searchQuery, setSearchQuery] = useState('');
   const [mobileDeckOpen, setMobileDeckOpen] = useState(false);
   const [expandedNetId, setExpandedNetId] = useState<string | null>(null);
+  const [spectrumHidden, setSpectrumHidden] = useState(false);
+
+  const listScrollRef = useRef<HTMLDivElement | null>(null);
+  const lastScrollTopRef = useRef(0);
+  const anchorScrollTopRef = useRef(0);
+  const scrollDirRef = useRef<'up' | 'down' | null>(null);
+  const scrollLockUntilRef = useRef(0);
+
+  useEffect(() => {
+    setSpectrumHidden(false);
+    lastScrollTopRef.current = 0;
+    anchorScrollTopRef.current = 0;
+    scrollDirRef.current = null;
+    listScrollRef.current?.scrollTo({ top: 0 });
+  }, [selectedCategory, searchQuery]);
+
+  const handleChannelListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    const currentTop = el.scrollTop;
+    const now = performance.now();
+
+    if (currentTop <= 16) {
+      lastScrollTopRef.current = currentTop;
+      anchorScrollTopRef.current = Math.max(0, currentTop);
+      scrollDirRef.current = null;
+      if (spectrumHidden) {
+        scrollLockUntilRef.current = now + 320;
+        setSpectrumHidden(false);
+      }
+      return;
+    }
+
+    const maxScroll = el.scrollHeight - el.clientHeight;
+    if (maxScroll <= 80 || currentTop >= maxScroll - 6) {
+      lastScrollTopRef.current = currentTop;
+      anchorScrollTopRef.current = currentTop;
+      return;
+    }
+
+    if (now < scrollLockUntilRef.current) {
+      lastScrollTopRef.current = currentTop;
+      anchorScrollTopRef.current = currentTop;
+      return;
+    }
+
+    const step = currentTop - lastScrollTopRef.current;
+    lastScrollTopRef.current = currentTop;
+
+    if (step > 0) {
+      if (scrollDirRef.current !== 'down') {
+        scrollDirRef.current = 'down';
+        anchorScrollTopRef.current = currentTop;
+      }
+      if (!spectrumHidden && currentTop > 28 && currentTop - anchorScrollTopRef.current > 18) {
+        scrollLockUntilRef.current = now + 320;
+        anchorScrollTopRef.current = currentTop;
+        setSpectrumHidden(true);
+      }
+    } else if (step < 0) {
+      if (scrollDirRef.current !== 'up') {
+        scrollDirRef.current = 'up';
+        anchorScrollTopRef.current = currentTop;
+      }
+      if (spectrumHidden && anchorScrollTopRef.current - currentTop > 18) {
+        scrollLockUntilRef.current = now + 320;
+        anchorScrollTopRef.current = currentTop;
+        setSpectrumHidden(false);
+      }
+    }
+  };
 
   const activeFreqHz = status?.active_freq_hz ?? 94800000;
   const [freqInputMhz, setFreqInputMhz] = useState((activeFreqHz / 1_000_000).toFixed(3));
@@ -472,24 +542,38 @@ export const RadioView: React.FC<RadioViewProps> = ({
     <div className="flex-1 min-h-0 flex overflow-hidden relative">
       {/* Left: Live Waterfall + Hong Kong FM Networks & Channel Directory */}
       <div className="flex-1 min-w-0 flex flex-col bg-[#0f0f10]">
-        <WaterfallCanvas
-          frame={waterfallFrame}
-          activeFreqHz={activeFreqHz}
-          bandwidthHz={bandwidthHz}
-          ecoMode={Boolean(status?.eco_mode)}
-          isRadioActive={isRadioActive}
-          onTuneFrequency={(freqHz) => {
-            onUnlockAudio();
-            onTune({
-              frequency_hz: freqHz,
-              mode: demodMode,
-              bandwidth_hz: bandwidthHz,
-              squelch_db: squelchDraft,
-              preset_id: null,
-              preset_name: 'Waterfall tune',
-            });
-          }}
-        />
+        <div
+          className={`shrink-0 grid transition-[grid-template-rows,opacity] duration-300 ease-out will-change-[grid-template-rows,opacity] ${
+            spectrumHidden
+              ? 'grid-rows-[0fr] opacity-0 pointer-events-none'
+              : 'grid-rows-[1fr] opacity-100'
+          }`}
+        >
+          <div
+            className={`overflow-hidden transition-transform duration-300 ease-out ${
+              spectrumHidden ? '-translate-y-3' : 'translate-y-0'
+            }`}
+          >
+            <WaterfallCanvas
+              frame={waterfallFrame}
+              activeFreqHz={activeFreqHz}
+              bandwidthHz={bandwidthHz}
+              ecoMode={Boolean(status?.eco_mode)}
+              isRadioActive={isRadioActive}
+              onTuneFrequency={(freqHz) => {
+                onUnlockAudio();
+                onTune({
+                  frequency_hz: freqHz,
+                  mode: demodMode,
+                  bandwidth_hz: bandwidthHz,
+                  squelch_db: squelchDraft,
+                  preset_id: null,
+                  preset_name: 'Waterfall tune',
+                });
+              }}
+            />
+          </div>
+        </div>
 
         {/* Mobile quick audio bar (always visible on phones so audio unlock/mute is 1 tap) */}
         <div className="md:hidden px-3 py-2 border-b border-[var(--hk-border)] hk-glass-bar flex items-center justify-between gap-2 shrink-0">
@@ -600,7 +684,11 @@ export const RadioView: React.FC<RadioViewProps> = ({
         </div>
 
         {/* Channel directory body */}
-        <div className="flex-1 overflow-y-auto px-4 md:px-6 py-3 space-y-2.5">
+        <div
+          ref={listScrollRef}
+          onScroll={handleChannelListScroll}
+          className="flex-1 overflow-y-auto px-4 md:px-6 py-3 space-y-2.5"
+        >
           {selectedCategory === 'FM Networks (HK & PRD)' ? (
             <div className="space-y-2.5">
               {filteredFmNetworks.map((net) => {
