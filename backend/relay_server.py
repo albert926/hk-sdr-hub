@@ -10,13 +10,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shutil
 import time
 import uuid
 from typing import Any, Dict, Optional, Set, Tuple
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.config import FRONTEND_DIST, get_antenna_coach, get_fm_networks_sorted, load_presets
@@ -104,6 +105,7 @@ class RelayHub:
 
         self.pending_cmds: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         self.measured_fm_db: Dict[int, float] = {}
+        self.latest_audio_sample_rate: int = 48000
 
     def status_snapshot(self) -> Dict[str, Any]:
         count = len(self.status_queues)
@@ -445,6 +447,8 @@ async def ws_host(websocket: WebSocket) -> None:
                 hub.latest_gps = data
                 hub._enqueue(hub.gps_queues, data)
             elif msg_type == "audio_meta" and isinstance(data, dict):
+                if data.get("sample_rate"):
+                    hub.latest_audio_sample_rate = int(data["sample_rate"])
                 hub._enqueue(hub.audio_queues, ("text", json.dumps(data)))
             elif msg_type == "cmd_res":
                 hub.resolve_command(payload)
@@ -574,6 +578,109 @@ async def ws_audio(websocket: WebSocket) -> None:
     finally:
         hub.audio_queues.discard(q)
         await hub.send_subscribers()
+
+
+@app.get("/api/audio/stream.mp3")
+async def stream_audio_mp3() -> StreamingResponse:
+    """Native Icecast-style live MP3 stream for iOS Safari / iOS PWA playback."""
+    lame_bin = shutil.which("lame")
+    if not lame_bin:
+        raise HTTPException(status_code=503, detail="lame encoder not installed")
+
+    sr_hz = 24000 if hub.latest_audio_sample_rate == 24000 else 48000
+    sr_khz = "24" if sr_hz == 24000 else "48"
+
+    async def mp3_generator():
+        q: asyncio.Queue[Tuple[str, Any]] = asyncio.Queue(maxsize=48)
+        hub.audio_queues.add(q)
+        await hub.send_subscribers()
+
+        proc = await asyncio.create_subprocess_exec(
+            lame_bin,
+            "--silent",
+            "-r",
+            "-s",
+            sr_khz,
+            "--bitwidth",
+            "16",
+            "--signed",
+            "--little-endian",
+            "-m",
+            "m",
+            "-b",
+            "96",
+            "--flush",
+            "-",
+            "-",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+
+        async def feed_pcm() -> None:
+            assert proc.stdin is not None
+            try:
+                # Prime encoder so iOS AVFoundation immediately receives initial MP3 frames
+                proc.stdin.write(b"\x00" * 4096)
+                await proc.stdin.drain()
+                while True:
+                    try:
+                        kind, payload = await asyncio.wait_for(q.get(), timeout=0.4)
+                    except asyncio.TimeoutError:
+                        # Keep-alive silence prevents iOS stream stall when squelched or tuning
+                        proc.stdin.write(b"\x00" * 4096)
+                        await proc.stdin.drain()
+                        continue
+                    if kind == "bytes" and payload:
+                        proc.stdin.write(payload)
+                        await proc.stdin.drain()
+            except (asyncio.CancelledError, BrokenPipeError, ConnectionResetError):
+                pass
+            except Exception:
+                pass
+
+        feed_task = asyncio.create_task(feed_pcm())
+        assert proc.stdout is not None
+        try:
+            while True:
+                chunk = await proc.stdout.read(1024)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            feed_task.cancel()
+            try:
+                await feed_task
+            except asyncio.CancelledError:
+                pass
+            if proc.stdin is not None:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except Exception:
+                        pass
+            hub.audio_queues.discard(q)
+            await hub.send_subscribers()
+
+    return StreamingResponse(
+        mp3_generator(),
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-store, no-cache, must-revalidate",
+            "Pragma": "no-cache",
+            "X-Accel-Buffering": "no",
+            "icy-name": "HK SDR Hub Live Radio",
+        },
+    )
 
 
 if FRONTEND_DIST.exists():

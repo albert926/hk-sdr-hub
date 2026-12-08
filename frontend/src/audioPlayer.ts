@@ -1,5 +1,13 @@
-import { wsUrl } from './api';
+import { getApiBaseUrl, wsUrl } from './api';
 import { AudioMeta } from './types';
+
+function isIosDevice(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return (
+    /iPad|iPhone|iPod/.test(navigator.userAgent) ||
+    (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1)
+  );
+}
 
 function createSilentWavDataUri(): string {
   const sampleRate = 8000;
@@ -49,6 +57,9 @@ export class PcmStreamPlayer {
   private ws: WebSocket | null = null;
   private silentAudioEl: HTMLAudioElement | null = null;
   private silentWavUri: string | null = null;
+  private iosStreamEl: HTMLAudioElement | null = null;
+  private iosMp3Enabled: boolean = isIosDevice();
+  private iosMp3Active = false;
   private nextPlayTime = 0;
   private muted = false;
   private volume = 0.85;
@@ -65,6 +76,68 @@ export class PcmStreamPlayer {
   ) {
     this.onMeta = onMeta;
     this.onStateChange = onStateChange;
+  }
+
+  private useIosMp3(): boolean {
+    return this.iosMp3Enabled && !this.localMode;
+  }
+
+  private async startIosMp3Stream(): Promise<boolean> {
+    if (!this.iosStreamEl) {
+      const el = document.createElement('audio');
+      el.style.display = 'none';
+      el.setAttribute('playsinline', 'true');
+      el.preload = 'none';
+      el.onerror = () => {
+        this.iosMp3Enabled = false;
+        this.iosMp3Active = false;
+        this.stopIosMp3Stream();
+      };
+      el.onplaying = () => {
+        this.iosMp3Active = true;
+        this.onStateChange?.(true, false);
+      };
+      el.onpause = () => {
+        this.iosMp3Active = false;
+        if (this.shouldStayConnected && !this.muted) {
+          this.onStateChange?.(true, true);
+        }
+      };
+      document.body.appendChild(el);
+      this.iosStreamEl = el;
+    }
+
+    const el = this.iosStreamEl;
+    el.volume = this.volume;
+    el.muted = this.muted;
+
+    const hadSrc = Boolean(el.getAttribute('src'));
+    if (!hadSrc || el.paused) {
+      el.src = `${getApiBaseUrl()}/api/audio/stream.mp3?_t=${Date.now()}`;
+      if (!hadSrc) {
+        el.load();
+      }
+    }
+
+    try {
+      await el.play();
+      this.iosMp3Active = true;
+      this.onStateChange?.(true, false);
+      return true;
+    } catch {
+      this.iosMp3Active = false;
+      this.onStateChange?.(true, true);
+      return false;
+    }
+  }
+
+  private stopIosMp3Stream(): void {
+    this.iosMp3Active = false;
+    if (this.iosStreamEl) {
+      this.iosStreamEl.pause();
+      this.iosStreamEl.removeAttribute('src');
+      this.iosStreamEl.load();
+    }
   }
 
   private activateIosPlaybackSession(): void {
@@ -104,6 +177,21 @@ export class PcmStreamPlayer {
    * Call synchronously inside a user tap/click handler to unlock iOS/Safari AudioContext.
    */
   public async ensureAudioReady(): Promise<boolean> {
+    if (this.useIosMp3()) {
+      if ('audioSession' in navigator) {
+        try {
+          (navigator as unknown as { audioSession?: { type: string } }).audioSession!.type =
+            'playback';
+        } catch {
+          // ignore
+        }
+      }
+      if (this.shouldStayConnected) {
+        return this.startIosMp3Stream();
+      }
+      return true;
+    }
+
     this.activateIosPlaybackSession();
 
     if (!this.ctx) {
@@ -186,6 +274,9 @@ export class PcmStreamPlayer {
       return;
     }
     this.shouldStayConnected = true;
+    if (this.useIosMp3()) {
+      void this.startIosMp3Stream();
+    }
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -202,8 +293,10 @@ export class PcmStreamPlayer {
     this.ws = ws;
 
     ws.onopen = () => {
-      const suspended = !this.ctx || this.ctx.state !== 'running';
-      this.onStateChange?.(true, suspended);
+      const needsGesture = this.useIosMp3()
+        ? !this.iosMp3Active
+        : !this.ctx || this.ctx.state !== 'running';
+      this.onStateChange?.(true, needsGesture);
     };
 
     ws.onmessage = (ev) => {
@@ -222,6 +315,10 @@ export class PcmStreamPlayer {
         return;
       }
 
+      if (this.useIosMp3()) {
+        return;
+      }
+
       if (ev.data instanceof ArrayBuffer) {
         this.schedulePcmChunk(ev.data);
       } else if (ev.data instanceof Blob) {
@@ -233,7 +330,10 @@ export class PcmStreamPlayer {
       if (this.ws === ws) {
         this.ws = null;
       }
-      this.onStateChange?.(false, Boolean(!this.ctx || this.ctx.state !== 'running'));
+      const needsGesture = this.useIosMp3()
+        ? !this.iosMp3Active
+        : Boolean(!this.ctx || this.ctx.state !== 'running');
+      this.onStateChange?.(false, needsGesture);
       if (this.shouldStayConnected) {
         this.reconnectTimer = window.setTimeout(() => {
           this.reconnectTimer = null;
@@ -297,11 +397,15 @@ export class PcmStreamPlayer {
       this.ws = null;
     }
     this.silentAudioEl?.pause();
+    this.stopIosMp3Stream();
     this.clearBuffer();
   }
 
   public setVolume(vol: number): void {
     this.volume = Math.max(0, Math.min(1, vol));
+    if (this.iosStreamEl) {
+      this.iosStreamEl.volume = this.volume;
+    }
     if (this.gainNode && this.ctx) {
       this.gainNode.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.02);
     }
@@ -309,6 +413,12 @@ export class PcmStreamPlayer {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
+    if (this.iosStreamEl) {
+      this.iosStreamEl.muted = this.muted;
+      if (!muted && this.useIosMp3() && this.shouldStayConnected && this.iosStreamEl.paused) {
+        void this.startIosMp3Stream();
+      }
+    }
     if (muted) {
       this.silentAudioEl?.pause();
     } else if (this.ctx) {
