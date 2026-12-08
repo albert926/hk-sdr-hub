@@ -235,11 +235,13 @@ export class BrowserHostEngine {
 
   setLocalClientActive(active: boolean): void {
     this.localClientActive = active;
-    if (active && this.uiState.status === 'hosting') {
+    if (this.uiState.status === 'hosting') {
       this.localCallbacks.onStatus?.(this.statusSnapshot());
-      if (this.mode === 'adsb') this.localCallbacks.onAdsb?.(this.latestAdsb);
-      else if (this.mode === 'ais') this.localCallbacks.onAis?.(this.latestAis);
-      else if (this.mode === 'gps') this.localCallbacks.onGps?.(this.latestGps);
+      if (active) {
+        if (this.mode === 'adsb') this.localCallbacks.onAdsb?.(this.latestAdsb);
+        else if (this.mode === 'ais') this.localCallbacks.onAis?.(this.latestAis);
+        else if (this.mode === 'gps') this.localCallbacks.onGps?.(this.latestGps);
+      }
     }
   }
 
@@ -327,9 +329,7 @@ export class BrowserHostEngine {
 
   private broadcastStatus(): void {
     const snap = this.statusSnapshot();
-    if (this.localClientActive) {
-      this.localCallbacks.onStatus?.(snap);
-    }
+    this.localCallbacks.onStatus?.(snap);
     this.sendJson('status', snap);
   }
 
@@ -578,9 +578,7 @@ export class BrowserHostEngine {
               gps: Number(d.gps ?? 0),
               audio: Number(d.audio ?? 0),
             };
-            if (this.localClientActive) {
-              this.localCallbacks.onStatus?.(this.statusSnapshot());
-            }
+            this.localCallbacks.onStatus?.(this.statusSnapshot());
             return;
           }
           if (msg.type === 'cmd') {
