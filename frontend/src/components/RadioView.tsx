@@ -52,6 +52,7 @@ interface RadioViewProps {
 const CATEGORIES = [
   'FM Networks (HK & PRD)',
   'All Presets',
+  'Motorola T460 (FRS/GMRS)',
   'Aviation (VHHH ATC)',
   'Aviation Weather',
   'Marine VHF',
