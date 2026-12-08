@@ -40,7 +40,7 @@ export interface HardwareStatus {
   dongle_name: string;
   sdrpp_running: boolean;
   usb_holder: string | null;
-  usb_conflict: 'sdrpp_busy' | 'usb_busy' | 'device_missing' | 'decoder_error' | null;
+  usb_conflict: 'sdrpp_busy' | 'usb_busy' | 'device_missing' | 'host_offline' | 'decoder_error' | null;
   last_error: string | null;
   released_for_sdrpp: boolean;
   driver_v4l_verified: boolean;

@@ -191,11 +191,17 @@ class HostRelayClient:
                 if msg.get("type") == "cmd":
                     asyncio.create_task(handle_cmd(msg))
 
+        async def heartbeat() -> None:
+            while True:
+                await asyncio.sleep(15.0)
+                enqueue('{"type":"ping"}')
+
         sender_task = asyncio.create_task(sender())
         receiver_task = asyncio.create_task(receiver())
+        heartbeat_task = asyncio.create_task(heartbeat())
         try:
             done, pending = await asyncio.wait(
-                [sender_task, receiver_task],
+                [sender_task, receiver_task, heartbeat_task],
                 return_when=asyncio.FIRST_COMPLETED,
             )
             for t in pending:
@@ -205,6 +211,9 @@ class HostRelayClient:
                 if exc is not None:
                     raise exc
         finally:
+            for t in (sender_task, receiver_task, heartbeat_task):
+                if not t.done():
+                    t.cancel()
             self.hw.unsubscribe(on_status)
             self.adsb.unsubscribe(on_adsb)
             self.ais.unsubscribe(on_ais)

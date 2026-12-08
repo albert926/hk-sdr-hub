@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Layers, Palette, Radio, Server, Smartphone, Usb, Waves } from 'lucide-react';
 import { THEMES, ThemeId } from '../theme';
 import { HardwareStatus } from '../types';
+import { BrowserHostUiState } from '../webusb/browserHostEngine';
 
 export type UserRole = 'host' | 'client' | 'both';
 
@@ -10,6 +11,8 @@ interface RoleStarterModalProps {
   theme: ThemeId;
   onChangeTheme: (t: ThemeId) => void;
   initialHostUrl?: string;
+  webUsbSupported: boolean;
+  browserHostState: BrowserHostUiState;
   onSelectRole: (role: UserRole, customHostUrl?: string) => void;
 }
 
@@ -38,6 +41,8 @@ export const RoleStarterModal: React.FC<RoleStarterModalProps> = ({
   theme,
   onChangeTheme,
   initialHostUrl = '',
+  webUsbSupported,
+  browserHostState,
   onSelectRole,
 }) => {
   const [customHostUrl, setCustomHostUrl] = useState(initialHostUrl);
@@ -124,9 +129,13 @@ export const RoleStarterModal: React.FC<RoleStarterModalProps> = ({
             Choose your mode
           </h1>
           <p className="text-[13px] leading-[20px] text-[var(--hk-text-secondary)]">
-            Host the V4L hardware station, connect remotely as a Client, or run both together on
-            this device.
+            {status?.relay_mode
+              ? 'Host your RTL-SDR Blog V4L directly from Chrome/Edge in this tab (stops automatically when closed), or connect remotely as a Client.'
+              : 'Host the V4L hardware station, connect remotely as a Client, or run both together on this device.'}
           </p>
+          {browserHostState.error && (
+            <p className="text-[12px] text-[#e5484d] pt-1">{browserHostState.error}</p>
+          )}
         </div>
 
         {/* 3 Role Selection Cards */}
@@ -144,21 +153,26 @@ export const RoleStarterModal: React.FC<RoleStarterModalProps> = ({
                 </div>
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-accent)] border border-[var(--hk-border)]">
                   <Usb className="w-3 h-3" />
-                  Hardware Host
+                  {status?.relay_mode
+                    ? webUsbSupported
+                      ? 'WebUSB Browser Host'
+                      : 'Chrome / Edge Required'
+                    : 'Hardware Host'}
                 </span>
               </div>
               <div className="space-y-1.5">
                 <div className="text-[16px] font-semibold text-[var(--hk-text)]">Hoster</div>
                 <p className="text-[13px] leading-[19px] text-[var(--hk-text-secondary)]">
-                  Lightweight station console for the Mac or SBC with the V4L plugged in—no map
-                  rendering overhead.
+                  {status?.relay_mode
+                    ? 'Plug your V4L into this computer and host straight from this browser tab—no terminal needed. Closing the tab stops hosting.'
+                    : 'Lightweight station console for the Mac or SBC with the V4L plugged in—no map rendering overhead.'}
                 </p>
               </div>
             </div>
             <div className="text-[12px] font-medium text-[var(--hk-accent)] flex items-center justify-between pt-2.5 border-t border-[var(--hk-border)]">
-              <span>Station Console</span>
+              <span>{status?.relay_mode ? 'Browser USB Host' : 'Station Console'}</span>
               <span className="transition-transform duration-200 group-hover:translate-x-0.5">
-                Start Hoster →
+                {status?.relay_mode ? 'Connect USB & Host →' : 'Start Hoster →'}
               </span>
             </div>
           </button>
@@ -221,21 +235,26 @@ export const RoleStarterModal: React.FC<RoleStarterModalProps> = ({
                   <Layers className="w-5 h-5 stroke-[1.6]" />
                 </div>
                 <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-accent)] border border-[var(--hk-border)]">
-                  All-in-One
+                  {status?.relay_mode
+                    ? webUsbSupported
+                      ? 'WebUSB + Full UI'
+                      : 'Chrome / Edge Required'
+                    : 'All-in-One'}
                 </span>
               </div>
               <div className="space-y-1.5">
                 <div className="text-[16px] font-semibold text-[var(--hk-text)]">Host + Client</div>
                 <p className="text-[13px] leading-[19px] text-[var(--hk-text-secondary)]">
-                  Host the V4L dongle here AND use the full ADS-B, AIS, Radio, Waterfall &amp; GPS
-                  dashboard right on this device.
+                  {status?.relay_mode
+                    ? 'Host the V4L dongle directly in this Chrome/Edge tab AND control ADS-B, AIS, Radio, Waterfall & GPS right here.'
+                    : 'Host the V4L dongle here AND use the full ADS-B, AIS, Radio, Waterfall & GPS dashboard right on this device.'}
                 </p>
               </div>
             </div>
             <div className="text-[12px] font-medium text-[var(--hk-accent)] flex items-center justify-between pt-2.5 border-t border-[var(--hk-border)]">
-              <span>Local Host + Full UI</span>
+              <span>{status?.relay_mode ? 'Browser Host + Full UI' : 'Local Host + Full UI'}</span>
               <span className="transition-transform duration-200 group-hover:translate-x-0.5">
-                Start Host + Client →
+                {status?.relay_mode ? 'Connect USB & Start →' : 'Start Host + Client →'}
               </span>
             </div>
           </button>

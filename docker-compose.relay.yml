@@ -1,0 +1,9 @@
+services:
+  hk-sdr-relay:
+    build:
+      context: .
+      dockerfile: Dockerfile.relay
+    container_name: hk-sdr-relay
+    restart: unless-stopped
+    ports:
+      - "8090:8090"

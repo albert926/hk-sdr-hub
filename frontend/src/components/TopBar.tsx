@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { THEMES, ThemeId } from '../theme';
 import { AppMode, HardwareStatus } from '../types';
+import { BrowserHostUiState } from '../webusb/browserHostEngine';
 import { UserRole } from './RoleStarterModal';
 
 interface TopBarProps {
@@ -35,6 +36,10 @@ interface TopBarProps {
   onToggleBiasT: (enable: boolean) => Promise<void>;
   onToggleEcoMode: (enable: boolean) => Promise<void>;
   onRetry: () => void;
+  webUsbSupported: boolean;
+  browserHostState: BrowserHostUiState;
+  onStartBrowserHost: () => void;
+  onStopBrowserHost: () => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
@@ -53,6 +58,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   onToggleBiasT,
   onToggleEcoMode,
   onRetry,
+  webUsbSupported,
+  browserHostState,
+  onStartBrowserHost,
+  onStopBrowserHost,
 }) => {
   const [controlsOpen, setControlsOpen] = useState(false);
   const [confirmingBias, setConfirmingBias] = useState(false);
@@ -81,7 +90,10 @@ export const TopBar: React.FC<TopBarProps> = ({
   let statusDotColor = 'bg-[#85858b]';
   let statusText = 'Checking';
   if (status) {
-    if (!dongleConnected) {
+    if (status.relay_mode && !status.host_online) {
+      statusDotColor = 'bg-[#d99b26]';
+      statusText = 'No Hoster';
+    } else if (!dongleConnected) {
       statusDotColor = 'bg-[#e5484d]';
       statusText = 'No V4L';
     } else if (conflict === 'sdrpp_busy' || conflict === 'usb_busy') {
@@ -400,6 +412,20 @@ export const TopBar: React.FC<TopBarProps> = ({
                   <Power className="w-3.5 h-3.5 text-[var(--hk-text-muted)]" />
                   <span>Release Dongle for SDR++</span>
                 </button>
+
+                {browserHostState.status === 'hosting' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setControlsOpen(false);
+                      onStopBrowserHost();
+                    }}
+                    className="w-full h-9 px-3 rounded-xl flex items-center justify-center gap-2 text-[12px] font-medium bg-[#e5484d]/15 hover:bg-[#e5484d]/25 text-[#e5484d] border border-[#e5484d]/30 transition-colors cursor-pointer"
+                  >
+                    <Power className="w-3.5 h-3.5" />
+                    <span>Stop Browser USB Hosting</span>
+                  </button>
+                )}
               </div>
             )}
           </div>
@@ -407,12 +433,12 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       {/* Inline conflict / status recovery strip */}
-      {(conflict || status?.released_for_sdrpp) && (
+      {(conflict || status?.released_for_sdrpp || (status?.relay_mode && !status?.host_online)) && (
         <div
           className={`px-4 py-2 border-t border-[var(--hk-border)] flex items-center justify-between gap-4 text-[12px] ${
             conflict === 'device_missing'
               ? 'bg-[#e5484d]/10 text-[var(--hk-text)]'
-              : conflict
+              : conflict || (status?.relay_mode && !status?.host_online)
                 ? 'bg-[#d99b26]/10 text-[var(--hk-text)]'
                 : 'bg-[var(--hk-surface)] text-[var(--hk-text-secondary)]'
           }`}
@@ -422,7 +448,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               className={`w-4 h-4 shrink-0 stroke-[1.5] ${
                 conflict === 'device_missing'
                   ? 'text-[var(--hk-danger)]'
-                  : conflict
+                  : conflict || (status?.relay_mode && !status?.host_online)
                     ? 'text-[var(--hk-warn)]'
                     : 'text-[var(--hk-text-muted)]'
               }`}
@@ -432,23 +458,50 @@ export const TopBar: React.FC<TopBarProps> = ({
                 'SDR++.app holds the V4L USB interface — stop playback or quit SDR++ before starting a mode'}
               {conflict === 'usb_busy' &&
                 (status?.last_error || 'V4L USB interface is held by another process — close it and retry')}
+              {(conflict === 'host_offline' || (status?.relay_mode && !status?.host_online)) &&
+                (browserHostState.error ||
+                  status?.last_error ||
+                  'No Hoster online — connect your USB V4L directly in Chrome/Edge or run ./start.sh --relay')}
               {conflict === 'device_missing' &&
-                'No RTL-SDR Blog V4L detected on USB — connect the dongle and retry'}
+                !(status?.relay_mode && !status?.host_online) &&
+                (status?.last_error || 'No RTL-SDR Blog V4L detected on USB — connect the dongle and retry')}
               {conflict === 'decoder_error' &&
                 (status?.last_error || 'Decoder stopped unexpectedly — check antenna and gain, then retry')}
               {!conflict &&
+                !(status?.relay_mode && !status?.host_online) &&
                 status?.released_for_sdrpp &&
                 'Dongle released for SDR++ — select any mode above to reclaim it'}
             </span>
           </div>
-          {conflict && (
-            <button
-              type="button"
-              onClick={onRetry}
-              className="h-7 px-3 rounded-lg text-[12px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border)] shrink-0 cursor-pointer"
-            >
-              Retry
-            </button>
+          {(conflict === 'host_offline' || (status?.relay_mode && !status?.host_online)) ? (
+            webUsbSupported ? (
+              <button
+                type="button"
+                onClick={onStartBrowserHost}
+                disabled={browserHostState.status === 'connecting'}
+                className="h-7 px-3 rounded-lg text-[12px] font-semibold bg-[var(--hk-accent)] text-[var(--hk-accent-fg)] shrink-0 cursor-pointer disabled:opacity-60"
+              >
+                {browserHostState.status === 'connecting' ? 'Connecting...' : 'Connect USB V4L'}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="h-7 px-3 rounded-lg text-[12px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border)] shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            )
+          ) : (
+            conflict && (
+              <button
+                type="button"
+                onClick={onRetry}
+                className="h-7 px-3 rounded-lg text-[12px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border)] shrink-0 cursor-pointer"
+              >
+                Retry
+              </button>
+            )
           )}
         </div>
       )}

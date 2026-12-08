@@ -11,6 +11,8 @@ import { RadioView } from './components/RadioView';
 import { RoleStarterModal, UserRole } from './components/RoleStarterModal';
 import { TopBar } from './components/TopBar';
 import { ThemeId, applyTheme, getSavedTheme } from './theme';
+import { BrowserHostEngine, BrowserHostUiState } from './webusb/browserHostEngine';
+import { isWebUsbSupported } from './webusb/webusbTypes';
 import {
   AdsbSnapshot,
   AisSnapshot,
@@ -94,8 +96,28 @@ export const App: React.FC = () => {
   const [needsAudioGesture, setNeedsAudioGesture] = useState(false);
   const [volume, setVolume] = useState(0.85);
   const [muted, setMuted] = useState(false);
+  const [browserHostState, setBrowserHostState] = useState<BrowserHostUiState>({
+    status: 'idle',
+    deviceName: null,
+    relayUrl: null,
+    error: null,
+  });
 
   const playerRef = useRef<PcmStreamPlayer | null>(null);
+  const browserHostRef = useRef<BrowserHostEngine | null>(null);
+  const webUsbSupported = isWebUsbSupported();
+
+  if (!browserHostRef.current) {
+    browserHostRef.current = new BrowserHostEngine((nextState) => {
+      setBrowserHostState(nextState);
+    });
+  }
+
+  useEffect(() => {
+    return () => {
+      void browserHostRef.current?.stopHosting();
+    };
+  }, []);
 
   useEffect(() => {
     const player = new PcmStreamPlayer(
@@ -284,6 +306,30 @@ export const App: React.FC = () => {
     setStatus(next);
   };
 
+  const handleStartBrowserHost = useCallback(
+    async (targetRole?: UserRole) => {
+      const fmFreqs: number[] = [];
+      for (const net of fmNetworks) {
+        for (const tx of net.transmitters) {
+          fmFreqs.push(tx.frequency_hz);
+        }
+      }
+      if (targetRole) {
+        setUserRole(targetRole);
+      }
+      try {
+        await browserHostRef.current?.connectAndStart(hostBaseUrl, fmFreqs);
+      } catch {
+        // Error is captured in browserHostState.error
+      }
+    },
+    [fmNetworks, hostBaseUrl]
+  );
+
+  const handleStopBrowserHost = useCallback(async () => {
+    await browserHostRef.current?.stopHosting();
+  }, []);
+
   const handleTuneRadio = async (params: {
     frequency_hz: number;
     mode: string;
@@ -399,10 +445,23 @@ export const App: React.FC = () => {
           theme={theme}
           onChangeTheme={setTheme}
           initialHostUrl={hostBaseUrl}
+          webUsbSupported={webUsbSupported}
+          browserHostState={browserHostState}
           onSelectRole={(role, customHostUrl) => {
             const normalized = setApiBaseUrl(customHostUrl || '');
             setHostBaseUrl(normalized);
-            setUserRole(role);
+            if (status?.relay_mode && (role === 'host' || role === 'both')) {
+              if (webUsbSupported && browserHostState.status !== 'hosting') {
+                void handleStartBrowserHost(role);
+              } else {
+                setUserRole(role);
+              }
+            } else {
+              if (role === 'client' && browserHostState.status === 'hosting') {
+                void handleStopBrowserHost();
+              }
+              setUserRole(role);
+            }
             if (
               role !== 'host' &&
               (status?.mode === 'adsb' ||
@@ -440,6 +499,10 @@ export const App: React.FC = () => {
         onToggleBiasT={handleToggleBiasT}
         onToggleEcoMode={handleToggleEcoMode}
         onRetry={() => void handleSelectMode(viewMode)}
+        webUsbSupported={webUsbSupported}
+        browserHostState={browserHostState}
+        onStartBrowserHost={() => void handleStartBrowserHost()}
+        onStopBrowserHost={() => void handleStopBrowserHost()}
       />
 
       <main className="flex-1 min-h-0 flex overflow-hidden">
@@ -452,6 +515,10 @@ export const App: React.FC = () => {
               onReleaseDongle={handleReleaseDongle}
               onToggleEcoMode={handleToggleEcoMode}
               coachNode={coachNode}
+              webUsbSupported={webUsbSupported}
+              browserHostState={browserHostState}
+              onStartBrowserHost={() => void handleStartBrowserHost()}
+              onStopBrowserHost={() => void handleStopBrowserHost()}
             />
           </div>
         ) : (

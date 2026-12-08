@@ -44,8 +44,8 @@ def _offline_status(connected_clients: int) -> Dict[str, Any]:
         "dongle_name": "Waiting for Hoster",
         "sdrpp_running": False,
         "usb_holder": None,
-        "usb_conflict": "device_missing",
-        "last_error": "No Hoster connected. Run ./start.sh --relay https://sdr.alberttalkstech.com on the device with your V4L plugged in.",
+        "usb_conflict": "host_offline",
+        "last_error": "No Hoster connected. Click 'Connect USB V4L' in Chrome/Edge to host from this browser, or run ./start.sh --relay on a portable server.",
         "released_for_sdrpp": False,
         "driver_v4l_verified": False,
         "platform": "relay",
@@ -103,6 +103,7 @@ class RelayHub:
         self.audio_queues: Set[asyncio.Queue[Tuple[str, Any]]] = set()
 
         self.pending_cmds: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
+        self.measured_fm_db: Dict[int, float] = {}
 
     def status_snapshot(self) -> Dict[str, Any]:
         count = len(self.status_queues)
@@ -113,6 +114,16 @@ class RelayHub:
         snap["host_online"] = True
         snap["host_name"] = self.host_name
         snap["connected_clients"] = count
+        if "antenna_coach" not in snap or not snap["antenna_coach"]:
+            mode = str(snap.get("mode", "idle"))
+            coach_freq = snap.get("active_freq_hz")
+            if mode == "adsb":
+                coach_freq = 1090000000
+            elif mode == "ais":
+                coach_freq = 162000000
+            elif mode == "gps":
+                coach_freq = 1575420000
+            snap["antenna_coach"] = get_antenna_coach(mode, coach_freq)
         return snap
 
     def _enqueue(self, queues: Set[asyncio.Queue[Any]], item: Any) -> None:
@@ -199,7 +210,7 @@ async def get_presets() -> Dict[str, Any]:
     data["fm_networks"] = get_fm_networks_sorted(
         user_lat=float(snap.get("user_lat", 22.3193)),
         user_lon=float(snap.get("user_lon", 114.1694)),
-        measured_db={},
+        measured_db=hub.measured_fm_db,
     )
     return data
 
@@ -250,7 +261,27 @@ async def _relay_post(path: str, request: Request, timeout: float = 20.0) -> JSO
 
 @app.post("/api/location")
 async def relay_location(request: Request) -> JSONResponse:
-    return await _relay_post("/api/location", request)
+    raw = await request.body()
+    body = None
+    if raw:
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = None
+    status_code, resp_body = await hub.send_command("POST", "/api/location", body=body)
+    if status_code >= 400:
+        detail = resp_body.get("detail") if isinstance(resp_body, dict) else str(resp_body)
+        raise HTTPException(status_code=status_code, detail=detail or f"Hoster error {status_code}")
+    if isinstance(resp_body, dict) and "fm_networks" not in resp_body:
+        status_obj = resp_body.get("status") if isinstance(resp_body.get("status"), dict) else {}
+        lat = status_obj.get("user_lat", body.get("lat", 22.3193) if isinstance(body, dict) else 22.3193)
+        lon = status_obj.get("user_lon", body.get("lon", 114.1694) if isinstance(body, dict) else 114.1694)
+        resp_body["fm_networks"] = get_fm_networks_sorted(
+            user_lat=float(lat),
+            user_lon=float(lon),
+            measured_db=hub.measured_fm_db,
+        )
+    return JSONResponse(content=resp_body, status_code=status_code)
 
 
 @app.post("/api/mode/adsb")
@@ -270,7 +301,36 @@ async def relay_radio(request: Request) -> JSONResponse:
 
 @app.post("/api/radio/scan-fm")
 async def relay_scan_fm(request: Request) -> JSONResponse:
-    return await _relay_post("/api/radio/scan-fm", request, timeout=45.0)
+    raw = await request.body()
+    body = None
+    if raw:
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except Exception:
+            body = None
+    status_code, resp_body = await hub.send_command("POST", "/api/radio/scan-fm", body=body, timeout=45.0)
+    if status_code >= 400:
+        detail = resp_body.get("detail") if isinstance(resp_body, dict) else str(resp_body)
+        raise HTTPException(status_code=status_code, detail=detail or f"Hoster error {status_code}")
+    if isinstance(resp_body, dict):
+        measured_raw = resp_body.get("measured_db")
+        if isinstance(measured_raw, dict):
+            parsed: Dict[int, float] = {}
+            for k, v in measured_raw.items():
+                try:
+                    parsed[int(k)] = float(v)
+                except Exception:
+                    pass
+            hub.measured_fm_db = parsed
+        if "fm_networks" not in resp_body:
+            snap = hub.status_snapshot()
+            resp_body["fm_networks"] = get_fm_networks_sorted(
+                user_lat=float(snap.get("user_lat", 22.3193)),
+                user_lon=float(snap.get("user_lon", 114.1694)),
+                measured_db=hub.measured_fm_db,
+            )
+            resp_body.setdefault("scanned_count", len(hub.measured_fm_db))
+    return JSONResponse(content=resp_body, status_code=status_code)
 
 
 @app.post("/api/mode/gps")
@@ -311,7 +371,7 @@ async def ws_host(websocket: WebSocket) -> None:
 
     try:
         while True:
-            message = await websocket.receive()
+            message = await asyncio.wait_for(websocket.receive(), timeout=35.0)
             if message["type"] == "websocket.disconnect":
                 break
             if "bytes" in message and message["bytes"] is not None:
@@ -328,7 +388,9 @@ async def ws_host(websocket: WebSocket) -> None:
                 continue
             msg_type = payload.get("type")
             data = payload.get("data")
-            if msg_type == "hello":
+            if msg_type == "ping":
+                await websocket.send_text('{"type":"pong"}')
+            elif msg_type == "hello":
                 if isinstance(data, dict) and data.get("host_name"):
                     hub.host_name = str(data["host_name"])
                 hub.broadcast_status()
@@ -350,13 +412,19 @@ async def ws_host(websocket: WebSocket) -> None:
                 hub._enqueue(hub.audio_queues, ("text", json.dumps(data)))
             elif msg_type == "cmd_res":
                 hub.resolve_command(payload)
-    except WebSocketDisconnect:
+    except (WebSocketDisconnect, asyncio.TimeoutError):
         pass
     finally:
         if hub.host_ws is websocket:
             hub.host_ws = None
             hub.host_name = None
             hub.latest_status = None
+            hub.latest_adsb = {**hub.latest_adsb, "running": False}
+            hub.latest_ais = {**hub.latest_ais, "running": False}
+            hub.latest_gps = {**hub.latest_gps, "running": False}
+            hub._enqueue(hub.adsb_queues, hub.latest_adsb)
+            hub._enqueue(hub.ais_queues, hub.latest_ais)
+            hub._enqueue(hub.gps_queues, hub.latest_gps)
             hub.fail_all_pending("Hoster disconnected.")
             hub.broadcast_status()
 

@@ -1,0 +1,1740 @@
+/**
+ * Pure TypeScript / TypedArray DSP engines for in-browser RTL-SDR Blog V4L hosting:
+ * - WebRadioDsp: Waterfall FFT + WFM (50us HK de-emphasis) / NFM / AM / USB / LSB -> PCM16
+ * - WebAdsbDecoder: 1090 MHz Mode-S preamble + PPM + CRC-24 + CPR position + DF17/4/5
+ * - WebAisDecoder: Dual-channel 161.975 & 162.025 MHz GMSK / NRZI / HDLC / CRC-16 + Msg 1/2/3/5/18/19/24
+ * - WebGpsScanner: 1575.42 MHz GPS L1 PRN 1..32 FFT Gold-code acquisition
+ * - measureFmHopPower: FM band FFT peak power scanner
+ */
+
+import {
+  AdsbSnapshot,
+  AircraftRecord,
+  AisSnapshot,
+  GpsSatellite,
+  GpsSnapshot,
+  VesselRecord,
+  WaterfallFrame,
+} from '../types';
+
+export function fft(re: Float32Array, im: Float32Array, inverse = false): void {
+  const n = re.length;
+  for (let i = 1, j = 0; i < n; i++) {
+    let bit = n >> 1;
+    for (; j & bit; bit >>= 1) {
+      j ^= bit;
+    }
+    j ^= bit;
+    if (i < j) {
+      const tr = re[i];
+      re[i] = re[j];
+      re[j] = tr;
+      const ti = im[i];
+      im[i] = im[j];
+      im[j] = ti;
+    }
+  }
+
+  const sign = inverse ? 1 : -1;
+  for (let len = 2; len <= n; len <<= 1) {
+    const ang = (sign * 2 * Math.PI) / len;
+    const wlenRe = Math.cos(ang);
+    const wlenIm = Math.sin(ang);
+    const half = len >> 1;
+    for (let i = 0; i < n; i += len) {
+      let wRe = 1.0;
+      let wIm = 0.0;
+      for (let j = 0; j < half; j++) {
+        const uRe = re[i + j];
+        const uIm = im[i + j];
+        const vRe = re[i + j + half] * wRe - im[i + j + half] * wIm;
+        const vIm = re[i + j + half] * wIm + im[i + j + half] * wRe;
+        re[i + j] = uRe + vRe;
+        im[i + j] = uIm + vIm;
+        re[i + j + half] = uRe - vRe;
+        im[i + j + half] = uIm - vIm;
+        const nextWRe = wRe * wlenRe - wIm * wlenIm;
+        wIm = wRe * wlenIm + wIm * wlenRe;
+        wRe = nextWRe;
+      }
+    }
+  }
+
+  if (inverse) {
+    const invN = 1.0 / n;
+    for (let i = 0; i < n; i++) {
+      re[i] *= invN;
+      im[i] *= invN;
+    }
+  }
+}
+
+export function haversineNm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const rNm = 3440.065;
+  const toRad = Math.PI / 180;
+  const p1 = lat1 * toRad;
+  const p2 = lat2 * toRad;
+  const dp = (lat2 - lat1) * toRad;
+  const dl = (lon2 - lon1) * toRad;
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2 * rNm * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0, 1 - a)));
+}
+
+export function initialBearing(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const toRad = Math.PI / 180;
+  const p1 = lat1 * toRad;
+  const p2 = lat2 * toRad;
+  const dl = (lon2 - lon1) * toRad;
+  const y = Math.sin(dl) * Math.cos(p2);
+  const x = Math.cos(p1) * Math.sin(p2) - Math.sin(p1) * Math.cos(p2) * Math.cos(dl);
+  return ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+}
+
+class RealBiquad {
+  private b0 = 1;
+  private b1 = 0;
+  private b2 = 0;
+  private a1 = 0;
+  private a2 = 0;
+  private x1 = 0;
+  private x2 = 0;
+  private y1 = 0;
+  private y2 = 0;
+
+  configureLowpass(fc: number, fs: number, q = 0.7071): void {
+    const w0 = (2 * Math.PI * Math.min(fc, fs * 0.45)) / fs;
+    const cosw0 = Math.cos(w0);
+    const alpha = Math.sin(w0) / (2 * q);
+    const a0 = 1 + alpha;
+    this.b0 = ((1 - cosw0) / 2) / a0;
+    this.b1 = (1 - cosw0) / a0;
+    this.b2 = ((1 - cosw0) / 2) / a0;
+    this.a1 = (-2 * cosw0) / a0;
+    this.a2 = (1 - alpha) / a0;
+  }
+
+  configureHighpass(fc: number, fs: number, q = 0.7071): void {
+    const w0 = (2 * Math.PI * Math.min(fc, fs * 0.45)) / fs;
+    const cosw0 = Math.cos(w0);
+    const alpha = Math.sin(w0) / (2 * q);
+    const a0 = 1 + alpha;
+    this.b0 = ((1 + cosw0) / 2) / a0;
+    this.b1 = -(1 + cosw0) / a0;
+    this.b2 = ((1 + cosw0) / 2) / a0;
+    this.a1 = (-2 * cosw0) / a0;
+    this.a2 = (1 - alpha) / a0;
+  }
+
+  reset(): void {
+    this.x1 = 0;
+    this.x2 = 0;
+    this.y1 = 0;
+    this.y2 = 0;
+  }
+
+  processSample(x: number): number {
+    const y = this.b0 * x + this.b1 * this.x1 + this.b2 * this.x2 - this.a1 * this.y1 - this.a2 * this.y2;
+    this.x2 = this.x1;
+    this.x1 = x;
+    this.y2 = this.y1;
+    this.y1 = y;
+    return y;
+  }
+}
+
+class ComplexBiquad {
+  private b0 = 1;
+  private b1 = 0;
+  private b2 = 0;
+  private a1 = 0;
+  private a2 = 0;
+  private xr1 = 0;
+  private xr2 = 0;
+  private yr1 = 0;
+  private yr2 = 0;
+  private xi1 = 0;
+  private xi2 = 0;
+  private yi1 = 0;
+  private yi2 = 0;
+
+  configureLowpass(fc: number, fs: number, q = 0.7071): void {
+    const w0 = (2 * Math.PI * Math.min(fc, fs * 0.45)) / fs;
+    const cosw0 = Math.cos(w0);
+    const alpha = Math.sin(w0) / (2 * q);
+    const a0 = 1 + alpha;
+    this.b0 = ((1 - cosw0) / 2) / a0;
+    this.b1 = (1 - cosw0) / a0;
+    this.b2 = ((1 - cosw0) / 2) / a0;
+    this.a1 = (-2 * cosw0) / a0;
+    this.a2 = (1 - alpha) / a0;
+  }
+
+  reset(): void {
+    this.xr1 = this.xr2 = this.yr1 = this.yr2 = 0;
+    this.xi1 = this.xi2 = this.yi1 = this.yi2 = 0;
+  }
+
+  processSample(re: number, im: number): [number, number] {
+    const yr =
+      this.b0 * re + this.b1 * this.xr1 + this.b2 * this.xr2 - this.a1 * this.yr1 - this.a2 * this.yr2;
+    this.xr2 = this.xr1;
+    this.xr1 = re;
+    this.yr2 = this.yr1;
+    this.yr1 = yr;
+
+    const yi =
+      this.b0 * im + this.b1 * this.xi1 + this.b2 * this.xi2 - this.a1 * this.yi1 - this.a2 * this.yi2;
+    this.xi2 = this.xi1;
+    this.xi1 = im;
+    this.yi2 = this.yi1;
+    this.yi1 = yi;
+
+    return [yr, yi];
+  }
+}
+
+function makeHannWindow(n: number): { win: Float32Array; norm: number } {
+  const win = new Float32Array(n);
+  let sum = 0;
+  for (let i = 0; i < n; i++) {
+    const w = 0.5 * (1 - Math.cos((2 * Math.PI * i) / (n - 1)));
+    win[i] = w;
+    sum += w;
+  }
+  return { win, norm: sum };
+}
+
+export interface RadioProcessResult {
+  pcmBytes: Uint8Array;
+  rmsDb: number;
+  spectrum: number[];
+  waterfall: WaterfallFrame | null;
+}
+
+export class WebRadioDsp {
+  centerHz: number;
+  demodMode: string;
+  bandwidthHz: number;
+  squelchDb: number;
+  readonly ecoMode: boolean;
+  readonly iqRate: number;
+  readonly audioRate: number;
+  readonly fftSize: number;
+  readonly blockIqSamples: number;
+
+  private wfWindow: Float32Array;
+  private wfWindowNorm: number;
+  private wfFftRe: Float32Array;
+  private wfFftIm: Float32Array;
+  private wfPowerAvg: Float32Array;
+
+  private audioSpecWin: Float32Array;
+  private audioSpecRe: Float32Array;
+  private audioSpecIm: Float32Array;
+  private audioSpecEdges: Float32Array;
+
+  private stage1Lp = new ComplexBiquad();
+  private stage2Lp = new ComplexBiquad();
+  private nbChanLp = new ComplexBiquad();
+  private wfmAudioLp = new RealBiquad();
+  private hp32k = new RealBiquad();
+  private ssbHp = new RealBiquad();
+  private ssbLp = new RealBiquad();
+
+  private deempAlpha: number;
+  private deempState = 0;
+  private prevWfmRe = 1;
+  private prevWfmIm = 0;
+  private prevNfmRe = 1;
+  private prevNfmIm = 0;
+  private bfoPhase = 0;
+  private frameCounter = 0;
+
+  private base256Re: Float32Array;
+  private base256Im: Float32Array;
+  private demod256: Float32Array;
+  private nb32Re: Float32Array;
+  private nb32Im: Float32Array;
+  private demod32: Float32Array;
+
+  constructor(
+    centerHz: number,
+    demodMode: string,
+    bandwidthHz: number,
+    squelchDb: number,
+    ecoMode = false
+  ) {
+    this.centerHz = Math.round(centerHz);
+    this.demodMode = demodMode.toUpperCase();
+    this.bandwidthHz = Math.round(bandwidthHz);
+    this.squelchDb = squelchDb;
+    this.ecoMode = ecoMode;
+
+    this.iqRate = ecoMode ? 256_000 : 1_024_000;
+    this.audioRate = ecoMode ? 24_000 : 48_000;
+    this.fftSize = ecoMode ? 128 : 256;
+    this.blockIqSamples = ecoMode ? 16_384 : 65_536;
+
+    const wf = makeHannWindow(this.fftSize);
+    this.wfWindow = wf.win;
+    this.wfWindowNorm = wf.norm;
+    this.wfFftRe = new Float32Array(this.fftSize);
+    this.wfFftIm = new Float32Array(this.fftSize);
+    this.wfPowerAvg = new Float32Array(this.fftSize);
+
+    const specN = 512;
+    this.audioSpecWin = makeHannWindow(specN).win;
+    this.audioSpecRe = new Float32Array(specN);
+    this.audioSpecIm = new Float32Array(specN);
+    this.audioSpecEdges = new Float32Array(25);
+    const fMin = 80.0;
+    const fMax = Math.min(11_500.0, this.audioRate * 0.48);
+    const ratio = fMax / fMin;
+    for (let i = 0; i <= 24; i++) {
+      this.audioSpecEdges[i] = fMin * Math.pow(ratio, i / 24);
+    }
+
+    this.stage1Lp.configureLowpass(110_000, 1_024_000);
+    this.stage2Lp.configureLowpass(14_000, 256_000);
+    this.wfmAudioLp.configureLowpass(ecoMode ? 11_000 : 16_000, 256_000);
+    this.hp32k.configureHighpass(120, 32_000);
+    this.ssbHp.configureHighpass(250, 32_000);
+
+    const dtWfm = 1.0 / 256_000.0;
+    this.deempAlpha = dtWfm / (50e-6 + dtWfm);
+
+    const n256 = this.blockIqSamples / (this.iqRate === 1_024_000 ? 4 : 1);
+    this.base256Re = new Float32Array(n256);
+    this.base256Im = new Float32Array(n256);
+    this.demod256 = new Float32Array(n256);
+    const n32 = n256 / 8;
+    this.nb32Re = new Float32Array(n32);
+    this.nb32Im = new Float32Array(n32);
+    this.demod32 = new Float32Array(n32);
+
+    this.rebuildChannelFilter();
+  }
+
+  private rebuildChannelFilter(): void {
+    const bw = Math.max(2400, Math.min(28_000, this.bandwidthHz));
+    const halfBw = Math.min(14_000, Math.max(1400, bw * 0.55));
+    this.nbChanLp.configureLowpass(halfBw, 32_000);
+    const ssbHi = Math.min(13_500, Math.max(2200, bw));
+    this.ssbLp.configureLowpass(ssbHi, 32_000);
+    this.bfoPhase = 0;
+  }
+
+  updateDemodParams(demodMode: string, bandwidthHz: number, squelchDb: number): void {
+    const modeU = demodMode.toUpperCase();
+    const bw = Math.round(bandwidthHz);
+    const changed = modeU !== this.demodMode || bw !== this.bandwidthHz;
+    this.demodMode = modeU;
+    this.bandwidthHz = bw;
+    this.squelchDb = squelchDb;
+    if (changed) {
+      this.rebuildChannelFilter();
+    }
+  }
+
+  processUint8Iq(raw: Uint8Array): RadioProcessResult {
+    const iqCount = raw.length >> 1;
+    if (iqCount < 4) {
+      return { pcmBytes: new Uint8Array(0), rmsDb: -90, spectrum: new Array(24).fill(0), waterfall: null };
+    }
+
+    let meanI = 0;
+    let meanQ = 0;
+    for (let i = 0; i < iqCount; i++) {
+      meanI += (raw[i * 2] - 127.5) / 128.0;
+      meanQ += (raw[i * 2 + 1] - 127.5) / 128.0;
+    }
+    meanI /= iqCount;
+    meanQ /= iqCount;
+
+    // 1. Waterfall FFT
+    this.frameCounter++;
+    let wfFrame: WaterfallFrame | null = null;
+    const emitWf = !this.ecoMode || this.frameCounter % 2 === 0;
+    if (emitWf && iqCount >= this.fftSize) {
+      const nSegs = Math.min(4, Math.floor(iqCount / this.fftSize));
+      this.wfPowerAvg.fill(0);
+      const fftN = this.fftSize;
+      const half = fftN >> 1;
+
+      for (let s = 0; s < nSegs; s++) {
+        const base = s * fftN;
+        for (let k = 0; k < fftN; k++) {
+          const idx = base + k;
+          const re = ((raw[idx * 2] - 127.5) / 128.0 - meanI) * this.wfWindow[k];
+          const im = ((raw[idx * 2 + 1] - 127.5) / 128.0 - meanQ) * this.wfWindow[k];
+          this.wfFftRe[k] = re;
+          this.wfFftIm[k] = im;
+        }
+        fft(this.wfFftRe, this.wfFftIm, false);
+        const invNormSq = 1.0 / (this.wfWindowNorm * this.wfWindowNorm);
+        for (let k = 0; k < fftN; k++) {
+          const shifted = (k + half) % fftN;
+          const pr = this.wfFftRe[k];
+          const pi = this.wfFftIm[k];
+          this.wfPowerAvg[shifted] += (pr * pr + pi * pi) * invNormSq;
+        }
+      }
+
+      const bins = new Array<number>(fftN);
+      for (let k = 0; k < fftN; k++) {
+        const db = 10.0 * Math.log10(this.wfPowerAvg[k] / nSegs + 1e-12);
+        const scaled = Math.max(0, Math.min(255, Math.round(((db + 75.0) / 70.0) * 255.0)));
+        bins[k] = scaled;
+      }
+      wfFrame = {
+        type: 'waterfall',
+        center_hz: this.centerHz,
+        span_hz: this.iqRate,
+        bandwidth_hz: this.bandwidthHz,
+        min_db: -75,
+        max_db: -5,
+        bins,
+      };
+    }
+
+    // 2. Decimate to 256 kHz base IQ
+    const n256 = this.iqRate === 1_024_000 ? Math.floor(iqCount / 4) : iqCount;
+    if (this.iqRate === 1_024_000) {
+      for (let i = 0; i < n256; i++) {
+        const b = i * 4;
+        let outR = 0;
+        let outI = 0;
+        for (let k = 0; k < 4; k++) {
+          const idx = b + k;
+          const re = (raw[idx * 2] - 127.5) / 128.0 - meanI;
+          const im = (raw[idx * 2 + 1] - 127.5) / 128.0 - meanQ;
+          const [fr, fi] = this.stage1Lp.processSample(re, im);
+          if (k === 3) {
+            outR = fr;
+            outI = fi;
+          }
+        }
+        this.base256Re[i] = outR;
+        this.base256Im[i] = outI;
+      }
+    } else {
+      for (let i = 0; i < n256; i++) {
+        this.base256Re[i] = (raw[i * 2] - 127.5) / 128.0 - meanI;
+        this.base256Im[i] = (raw[i * 2 + 1] - 127.5) / 128.0 - meanQ;
+      }
+    }
+
+    // 3. Demodulate
+    let audio: Float32Array;
+    if (this.demodMode === 'WFM') {
+      let pwrSum = 0;
+      let prevR = this.prevWfmRe;
+      let prevI = this.prevWfmIm;
+      for (let i = 0; i < n256; i++) {
+        const r = this.base256Re[i];
+        const im = this.base256Im[i];
+        pwrSum += r * r + im * im;
+        const prodR = r * prevR + im * prevI;
+        const prodI = im * prevR - r * prevI;
+        prevR = r;
+        prevI = im;
+        let d = Math.atan2(prodI, prodR) * 0.55;
+        this.deempState = this.deempState + this.deempAlpha * (d - this.deempState);
+        d = this.wfmAudioLp.processSample(this.deempState);
+        this.demod256[i] = d;
+      }
+      this.prevWfmRe = prevR;
+      this.prevWfmIm = prevI;
+
+      const chanDb = 10.0 * Math.log10(pwrSum / n256 + 1e-12);
+      const mutedBySquelch = this.squelchDb > -85.0 && chanDb < this.squelchDb;
+
+      // Resample 256k -> 48k (3/16) or 24k (3/32)
+      const step = this.ecoMode ? 32 / 3 : 16 / 3;
+      const outLen = Math.floor(n256 / step);
+      audio = new Float32Array(outLen);
+      if (!mutedBySquelch) {
+        for (let i = 0; i < outLen; i++) {
+          const pos = i * step;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const s0 = this.demod256[idx];
+          const s1 = idx + 1 < n256 ? this.demod256[idx + 1] : s0;
+          audio[i] = s0 + frac * (s1 - s0);
+        }
+      }
+    } else {
+      const n32 = Math.floor(n256 / 8);
+      let pwrSum = 0;
+      for (let i = 0; i < n32; i++) {
+        const b = i * 8;
+        let outR = 0;
+        let outI = 0;
+        for (let k = 0; k < 8; k++) {
+          const [fr, fi] = this.stage2Lp.processSample(this.base256Re[b + k], this.base256Im[b + k]);
+          if (k === 7) {
+            const [cr, ci] = this.nbChanLp.processSample(fr, fi);
+            outR = cr;
+            outI = ci;
+          }
+        }
+        this.nb32Re[i] = outR;
+        this.nb32Im[i] = outI;
+        pwrSum += outR * outR + outI * outI;
+      }
+      const chanDb = 10.0 * Math.log10(pwrSum / n32 + 1e-12);
+
+      if (this.demodMode === 'AM') {
+        let sqSum = 0;
+        for (let i = 0; i < n32; i++) {
+          const env = Math.hypot(this.nb32Re[i], this.nb32Im[i]);
+          const hp = this.hp32k.processSample(env);
+          this.demod32[i] = hp;
+          sqSum += hp * hp;
+        }
+        const agc = Math.min(12.0, 0.25 / Math.max(0.02, Math.sqrt(sqSum / n32 + 1e-9)));
+        for (let i = 0; i < n32; i++) {
+          this.demod32[i] *= agc;
+        }
+      } else if (this.demodMode === 'USB' || this.demodMode === 'LSB') {
+        const bfoHz = this.demodMode === 'USB' ? 1500.0 : -1500.0;
+        const dPhase = (2.0 * Math.PI * bfoHz) / 32_000.0;
+        let phase = this.bfoPhase;
+        let sqSum = 0;
+        for (let i = 0; i < n32; i++) {
+          const c = Math.cos(phase);
+          const s = Math.sin(phase);
+          phase += dPhase;
+          const shifted = this.nb32Re[i] * c - this.nb32Im[i] * s;
+          const bp = this.ssbLp.processSample(this.ssbHp.processSample(shifted));
+          this.demod32[i] = bp;
+          sqSum += bp * bp;
+        }
+        this.bfoPhase = phase % (2.0 * Math.PI);
+        const agc = Math.min(16.0, 0.25 / Math.max(0.01, Math.sqrt(sqSum / n32 + 1e-9)));
+        for (let i = 0; i < n32; i++) {
+          this.demod32[i] *= agc;
+        }
+      } else {
+        // NFM
+        let prevR = this.prevNfmRe;
+        let prevI = this.prevNfmIm;
+        for (let i = 0; i < n32; i++) {
+          const r = this.nb32Re[i];
+          const im = this.nb32Im[i];
+          const prodR = r * prevR + im * prevI;
+          const prodI = im * prevR - r * prevI;
+          prevR = r;
+          prevI = im;
+          this.demod32[i] = this.hp32k.processSample(Math.atan2(prodI, prodR) * 0.45);
+        }
+        this.prevNfmRe = prevR;
+        this.prevNfmIm = prevI;
+      }
+
+      const mutedBySquelch = this.squelchDb > -85.0 && chanDb < this.squelchDb;
+      const step = this.ecoMode ? 4 / 3 : 2 / 3; // 32k -> 24k or 48k
+      const outLen = Math.floor(n32 / step);
+      audio = new Float32Array(outLen);
+      if (!mutedBySquelch) {
+        for (let i = 0; i < outLen; i++) {
+          const pos = i * step;
+          const idx = Math.floor(pos);
+          const frac = pos - idx;
+          const s0 = this.demod32[idx];
+          const s1 = idx + 1 < n32 ? this.demod32[idx + 1] : s0;
+          audio[i] = s0 + frac * (s1 - s0);
+        }
+      }
+    }
+
+    // Soft limiter + RMS + PCM16
+    const pcm = new Int16Array(audio.length);
+    let rmsSum = 0;
+    for (let i = 0; i < audio.length; i++) {
+      const s = Math.tanh(audio[i]);
+      audio[i] = s;
+      rmsSum += s * s;
+      pcm[i] = Math.max(-32768, Math.min(32767, Math.round(s * 32767.0)));
+    }
+    const rms = Math.sqrt(rmsSum / Math.max(1, audio.length) + 1e-12);
+    const rmsDb = Math.round(Math.max(-90, Math.min(0, 20 * Math.log10(rms + 1e-12))) * 10) / 10;
+
+    // 24-bar audio spectrum
+    const bars = new Array<number>(24).fill(0);
+    const specN = 512;
+    if (audio.length >= specN) {
+      const start = audio.length - specN;
+      for (let i = 0; i < specN; i++) {
+        this.audioSpecRe[i] = audio[start + i] * this.audioSpecWin[i];
+        this.audioSpecIm[i] = 0;
+      }
+      fft(this.audioSpecRe, this.audioSpecIm, false);
+      const scale = 1.0 / (specN * 0.5);
+      const binHz = this.audioRate / specN;
+      for (let b = 0; b < 24; b++) {
+        const kStart = Math.max(1, Math.floor(this.audioSpecEdges[b] / binHz));
+        const kEnd = Math.min(specN >> 1, Math.ceil(this.audioSpecEdges[b + 1] / binHz));
+        let maxMag = 0;
+        for (let k = kStart; k < kEnd; k++) {
+          const m = Math.hypot(this.audioSpecRe[k], this.audioSpecIm[k]) * scale;
+          if (m > maxMag) maxMag = m;
+        }
+        const db = 20 * Math.log10(maxMag + 1e-6);
+        bars[b] = Math.round(Math.max(0, Math.min(1, (db + 65.0) / 55.0)) * 1000) / 1000;
+      }
+    }
+
+    return {
+      pcmBytes: new Uint8Array(pcm.buffer),
+      rmsDb,
+      spectrum: bars,
+      waterfall: wfFrame,
+    };
+  }
+}
+
+// =============================================================================
+// ADS-B 1090 MHz Mode-S Decoder (2.0 MS/s uint8 IQ -> AdsbSnapshot)
+// =============================================================================
+
+const MODES_POLY = 0xfff409;
+const MODES_CHARSET = '#ABCDEFGHIJKLMNOPQRSTUVWXYZ##### ###############0123456789######';
+
+function createMagLut(): Uint16Array {
+  const lut = new Uint16Array(65536);
+  for (let i = 0; i < 256; i++) {
+    for (let q = 0; q < 256; q++) {
+      const di = i - 127.5;
+      const dq = q - 127.5;
+      lut[(i << 8) | q] = Math.round(Math.hypot(di, dq) * 256);
+    }
+  }
+  return lut;
+}
+
+const MAG_LUT = createMagLut();
+
+function modesChecksum(bytes: Uint8Array, bitLen: number): number {
+  let crc = 0;
+  const nBytes = bitLen >> 3;
+  for (let i = 0; i < nBytes - 3; i++) {
+    crc ^= bytes[i] << 16;
+    for (let b = 0; b < 8; b++) {
+      if (crc & 0x800000) {
+        crc = ((crc << 1) ^ MODES_POLY) & 0xffffff;
+      } else {
+        crc = (crc << 1) & 0xffffff;
+      }
+    }
+  }
+  const rem = ((bytes[nBytes - 3] << 16) | (bytes[nBytes - 2] << 8) | bytes[nBytes - 1]) >>> 0;
+  return (crc ^ rem) & 0xffffff;
+}
+
+function buildCrc1BitTable(bitLen: number): Map<number, number> {
+  const map = new Map<number, number>();
+  const nBytes = bitLen >> 3;
+  const buf = new Uint8Array(nBytes);
+  for (let bit = 0; bit < bitLen; bit++) {
+    buf.fill(0);
+    buf[bit >> 3] = 0x80 >> (bit & 7);
+    const syn = modesChecksum(buf, bitLen);
+    if (syn !== 0 && !map.has(syn)) {
+      map.set(syn, bit);
+    }
+  }
+  return map;
+}
+
+const CRC_SYNDROME_112 = buildCrc1BitTable(112);
+const CRC_SYNDROME_56 = buildCrc1BitTable(56);
+
+function cprNl(lat: number): number {
+  if (Math.abs(lat) >= 87.0) return 1;
+  const nz = 15;
+  const a = 1 - Math.cos(Math.PI / (2 * nz));
+  const b = Math.cos((Math.PI / 180) * Math.abs(lat)) ** 2;
+  const nl = Math.floor((2 * Math.PI) / Math.acos(1 - a / b));
+  return Math.max(1, nl);
+}
+
+function decodeCprGlobal(
+  latEven: number,
+  lonEven: number,
+  latOdd: number,
+  lonOdd: number,
+  isOdd: boolean
+): [number, number] | null {
+  const dLat0 = 360.0 / 60.0;
+  const dLat1 = 360.0 / 59.0;
+  const yz0 = latEven / 131072.0;
+  const yz1 = latOdd / 131072.0;
+  const xz0 = lonEven / 131072.0;
+  const xz1 = lonOdd / 131072.0;
+
+  const j = Math.floor(59 * yz0 - 60 * yz1 + 0.5);
+  let rlat0 = dLat0 * (((j % 60) + 60) % 60 + yz0);
+  let rlat1 = dLat1 * (((j % 59) + 59) % 59 + yz1);
+  if (rlat0 >= 270) rlat0 -= 360;
+  if (rlat1 >= 270) rlat1 -= 360;
+
+  if (cprNl(rlat0) !== cprNl(rlat1)) return null;
+  const lat = isOdd ? rlat1 : rlat0;
+  const nl = cprNl(lat);
+  const ni = Math.max(1, isOdd ? nl - 1 : nl);
+  const dLon = 360.0 / ni;
+  const m = Math.floor(xz0 * (nl - 1) - xz1 * nl + 0.5);
+  const xz = isOdd ? xz1 : xz0;
+  let lon = dLon * (((m % ni) + ni) % ni + xz);
+  if (lon > 180) lon -= 360;
+  if (lat < -90 || lat > 90 || lon < -180 || lon > 180) return null;
+  return [lat, lon];
+}
+
+function decodeCprLocal(refLat: number, refLon: number, cprLat: number, cprLon: number, isOdd: boolean): [number, number] | null {
+  const dLat = 360.0 / (isOdd ? 59.0 : 60.0);
+  const yz = cprLat / 131072.0;
+  const j = Math.floor(refLat / dLat) + Math.floor(0.5 + ((refLat % dLat + dLat) % dLat) / dLat - yz);
+  const lat = dLat * (j + yz);
+  const nl = Math.max(1, cprNl(lat) - (isOdd ? 1 : 0));
+  const dLon = 360.0 / nl;
+  const xz = cprLon / 131072.0;
+  const m = Math.floor(refLon / dLon) + Math.floor(0.5 + ((refLon % dLon + dLon) % dLon) / dLon - xz);
+  let lon = dLon * (m + xz);
+  if (lon > 180) lon -= 360;
+  if (Math.abs(lat - refLat) > 2.5 || Math.abs(lon - refLon) > 2.5) return null;
+  return [lat, lon];
+}
+
+function decodeGillhamAlt(ac13: number): number | null {
+  // Mode C / AC 13-bit altitude (bit 6 = M, bit 4 = Q)
+  const qBit = (ac13 >> 4) & 1;
+  if (!qBit) return null;
+  const n = ((ac13 & 0x1f80) >> 2) | ((ac13 & 0x0020) >> 1) | (ac13 & 0x000f);
+  return n * 25 - 1000;
+}
+
+interface InternalAircraft {
+  hex: string;
+  callsign: string | null;
+  lat: number | null;
+  lon: number | null;
+  alt_ft: number | null;
+  alt_label: string | null;
+  gs_kt: number | null;
+  track_deg: number | null;
+  vrate_fpm: number | null;
+  squawk: string | null;
+  rssi_dbfs: number | null;
+  messages: number;
+  category: string | null;
+  lastSeenMs: number;
+  trail: [number, number][];
+  evenCpr?: { lat: number; lon: number; ts: number };
+  oddCpr?: { lat: number; lon: number; ts: number };
+}
+
+export class WebAdsbDecoder {
+  private refLat = 22.3193;
+  private refLon = 114.1694;
+  private totalMessages = 0;
+  private msgTimestamps: number[] = [];
+  private aircraft = new Map<string, InternalAircraft>();
+  private running = false;
+
+  setReferenceLocation(lat: number, lon: number): void {
+    this.refLat = lat;
+    this.refLon = lon;
+  }
+
+  setRunning(running: boolean): void {
+    this.running = running;
+  }
+
+  processBuffer(raw: Uint8Array): void {
+    const nSamples = raw.length >> 1;
+    if (nSamples < 256) return;
+    const mag = new Uint16Array(nSamples);
+    for (let i = 0; i < nSamples; i++) {
+      mag[i] = MAG_LUT[(raw[i * 2] << 8) | raw[i * 2 + 1]];
+    }
+
+    const nowMs = Date.now();
+    const limit = nSamples - 242;
+    const bytes = new Uint8Array(14);
+
+    for (let i = 0; i < limit; i++) {
+      // Preamble at 2.0 MS/s: pulses at 0, 2, 7, 9; lows at 1, 3, 4, 5, 6, 8, 10..15
+      const m0 = mag[i];
+      const m2 = mag[i + 2];
+      const m7 = mag[i + 7];
+      const m9 = mag[i + 9];
+      if (m0 <= mag[i + 1] || m2 <= mag[i + 3] || m7 <= mag[i + 8] || m9 <= mag[i + 10]) {
+        continue;
+      }
+      const high = m0 + m2 + m7 + m9;
+      if (high < 6000) continue;
+      const low = (mag[i + 1] + mag[i + 3] + mag[i + 4] + mag[i + 5] + mag[i + 6] + mag[i + 8]) / 6;
+      if (high < low * 6.5) continue;
+      const quietTail = (mag[i + 11] + mag[i + 12] + mag[i + 13] + mag[i + 14]) / 4;
+      if (quietTail * 2 > high * 0.5) continue;
+
+      const msgStart = i + 16;
+      bytes.fill(0);
+      let sigSum = 0;
+      for (let b = 0; b < 112; b++) {
+        const a = mag[msgStart + b * 2];
+        const c = mag[msgStart + b * 2 + 1];
+        if (a > c) {
+          bytes[b >> 3] |= 0x80 >> (b & 7);
+          sigSum += a;
+        } else {
+          sigSum += c;
+        }
+      }
+
+      const df = (bytes[0] >> 3) & 0x1f;
+      const bitLen = df === 17 || df === 18 || df === 16 || df === 20 || df === 21 ? 112 : df === 4 || df === 5 || df === 11 ? 56 : 0;
+      if (!bitLen) continue;
+
+      let syn = modesChecksum(bytes, bitLen);
+      if (syn !== 0 && (df === 17 || df === 18 || df === 11)) {
+        const table = bitLen === 112 ? CRC_SYNDROME_112 : CRC_SYNDROME_56;
+        const fixBit = table.get(syn);
+        if (fixBit !== undefined) {
+          bytes[fixBit >> 3] ^= 0x80 >> (fixBit & 7);
+          syn = 0;
+        }
+      }
+
+      if (df === 17 || df === 18 || df === 11) {
+        if (syn !== 0) continue;
+      } else {
+        // DF4/5/20/21 XOR ICAO onto CRC; check if recovered ICAO is already known
+        const icaoGuess = syn.toString(16).toUpperCase().padStart(6, '0');
+        if (!this.aircraft.has(icaoGuess)) continue;
+      }
+
+      const rssi = Math.round((20 * Math.log10(sigSum / bitLen / (128 * 256) + 1e-6)) * 10) / 10;
+      this.ingestValidFrame(bytes, df, syn, rssi, nowMs);
+      i += 16 + bitLen * 2 - 1;
+    }
+  }
+
+  private ingestValidFrame(bytes: Uint8Array, df: number, crcRemainder: number, rssi: number, nowMs: number): void {
+    const icaoNum =
+      df === 17 || df === 18 || df === 11
+        ? (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]
+        : crcRemainder;
+    const hex = icaoNum.toString(16).toUpperCase().padStart(6, '0');
+
+    this.totalMessages++;
+    this.msgTimestamps.push(nowMs);
+
+    let ac = this.aircraft.get(hex);
+    if (!ac) {
+      ac = {
+        hex,
+        callsign: null,
+        lat: null,
+        lon: null,
+        alt_ft: null,
+        alt_label: null,
+        gs_kt: null,
+        track_deg: null,
+        vrate_fpm: null,
+        squawk: null,
+        rssi_dbfs: rssi,
+        messages: 0,
+        category: null,
+        lastSeenMs: nowMs,
+        trail: [],
+      };
+      this.aircraft.set(hex, ac);
+    }
+
+    ac.messages++;
+    ac.lastSeenMs = nowMs;
+    ac.rssi_dbfs = rssi;
+
+    if (df === 4 || df === 20) {
+      const ac13 = ((bytes[2] & 0x1f) << 8) | bytes[3];
+      const alt = decodeGillhamAlt(ac13);
+      if (alt !== null) {
+        ac.alt_ft = alt;
+        ac.alt_label = String(alt);
+      }
+    } else if (df === 5 || df === 21) {
+      const id13 = ((bytes[2] & 0x1f) << 8) | bytes[3];
+      const a = ((id13 >> 7) & 4) | ((id13 >> 10) & 2) | ((id13 >> 13) & 1);
+      const b = ((id13 >> 1) & 4) | ((id13 >> 4) & 2) | ((id13 >> 7) & 1);
+      const c = ((id13 >> 8) & 4) | ((id13 >> 11) & 2) | ((id13 >> 14) & 1);
+      const d = (id13 & 1) | ((id13 >> 2) & 2) | ((id13 >> 4) & 4);
+      ac.squawk = `${a}${b}${c}${d}`.slice(0, 4);
+    } else if (df === 17 || df === 18) {
+      const tc = (bytes[4] >> 3) & 0x1f;
+      if (tc >= 1 && tc <= 4) {
+        const ca = bytes[4] & 0x07;
+        ac.category = `A${Math.max(0, 4 - tc) * 0 + ca}`;
+        if (tc === 4) ac.category = `A${ca}`;
+        else if (tc === 3) ac.category = `B${ca}`;
+        else if (tc === 2) ac.category = `C${ca}`;
+        const c1 = (bytes[5] >> 2) & 0x3f;
+        const c2 = ((bytes[5] & 0x03) << 4) | ((bytes[6] >> 4) & 0x0f);
+        const c3 = ((bytes[6] & 0x0f) << 2) | ((bytes[7] >> 6) & 0x03);
+        const c4 = bytes[7] & 0x3f;
+        const c5 = (bytes[8] >> 2) & 0x3f;
+        const c6 = ((bytes[8] & 0x03) << 4) | ((bytes[9] >> 4) & 0x0f);
+        const c7 = ((bytes[9] & 0x0f) << 2) | ((bytes[10] >> 6) & 0x03);
+        const c8 = bytes[10] & 0x3f;
+        const cs = [c1, c2, c3, c4, c5, c6, c7, c8]
+          .map((idx) => MODES_CHARSET[idx] || ' ')
+          .join('')
+          .trim();
+        if (cs) ac.callsign = cs;
+      } else if (tc >= 9 && tc <= 18) {
+        const alt12 = (bytes[5] << 4) | ((bytes[6] >> 4) & 0x0f);
+        const qBit = (alt12 >> 4) & 1;
+        if (qBit) {
+          const n = ((alt12 & 0xfe0) >> 1) | (alt12 & 0x0f);
+          const alt = n * 25 - 1000;
+          ac.alt_ft = alt;
+          ac.alt_label = String(alt);
+        }
+        const fFlag = ((bytes[6] >> 2) & 1) === 1;
+        const cprLat = ((bytes[6] & 0x03) << 15) | (bytes[7] << 7) | ((bytes[8] >> 1) & 0x7f);
+        const cprLon = ((bytes[8] & 0x01) << 16) | (bytes[9] << 8) | bytes[10];
+        if (fFlag) {
+          ac.oddCpr = { lat: cprLat, lon: cprLon, ts: nowMs };
+        } else {
+          ac.evenCpr = { lat: cprLat, lon: cprLon, ts: nowMs };
+        }
+
+        let pos: [number, number] | null = null;
+        if (ac.evenCpr && ac.oddCpr && Math.abs(ac.evenCpr.ts - ac.oddCpr.ts) < 15_000) {
+          pos = decodeCprGlobal(ac.evenCpr.lat, ac.evenCpr.lon, ac.oddCpr.lat, ac.oddCpr.lon, fFlag);
+        } else {
+          pos = decodeCprLocal(this.refLat, this.refLon, cprLat, cprLon, fFlag);
+        }
+        if (pos) {
+          const [lat, lon] = pos;
+          ac.lat = Math.round(lat * 100000) / 100000;
+          ac.lon = Math.round(lon * 100000) / 100000;
+          const last = ac.trail[ac.trail.length - 1];
+          if (!last || Math.abs(last[0] - ac.lat) > 0.0005 || Math.abs(last[1] - ac.lon) > 0.0005) {
+            ac.trail.push([ac.lat, ac.lon]);
+            if (ac.trail.length > 80) ac.trail.shift();
+          }
+        }
+      } else if (tc === 19) {
+        const sub = bytes[4] & 0x07;
+        if (sub === 1 || sub === 2) {
+          const ewSign = (bytes[5] >> 2) & 1 ? -1 : 1;
+          const ewVel = ((bytes[5] & 0x03) << 8) | bytes[6];
+          const nsSign = (bytes[7] >> 7) & 1 ? -1 : 1;
+          const nsVel = ((bytes[7] & 0x7f) << 3) | ((bytes[8] >> 5) & 0x07);
+          if (ewVel > 0 && nsVel > 0) {
+            const vx = ewSign * (ewVel - 1) * (sub === 2 ? 4 : 1);
+            const vy = nsSign * (nsVel - 1) * (sub === 2 ? 4 : 1);
+            ac.gs_kt = Math.round(Math.hypot(vx, vy) * 10) / 10;
+            ac.track_deg = Math.round((((Math.atan2(vx, vy) * 180) / Math.PI) + 360) % 360 * 10) / 10;
+          }
+        }
+        const vrSign = (bytes[8] >> 3) & 1 ? -1 : 1;
+        const vr = ((bytes[8] & 0x07) << 6) | ((bytes[9] >> 2) & 0x3f);
+        if (vr > 0) {
+          ac.vrate_fpm = vrSign * (vr - 1) * 64;
+        }
+      }
+    }
+  }
+
+  snapshot(): AdsbSnapshot {
+    const nowMs = Date.now();
+    while (this.msgTimestamps.length > 0 && nowMs - this.msgTimestamps[0] > 5000) {
+      this.msgTimestamps.shift();
+    }
+    for (const [hex, ac] of this.aircraft.entries()) {
+      if (nowMs - ac.lastSeenMs > 90_000) {
+        this.aircraft.delete(hex);
+      }
+    }
+
+    const list: AircraftRecord[] = [];
+    let withPos = 0;
+    for (const ac of this.aircraft.values()) {
+      let distNm: number | null = null;
+      let bearing: number | null = null;
+      if (ac.lat !== null && ac.lon !== null) {
+        withPos++;
+        distNm = Math.round(haversineNm(this.refLat, this.refLon, ac.lat, ac.lon) * 10) / 10;
+        bearing = Math.round(initialBearing(this.refLat, this.refLon, ac.lat, ac.lon));
+      }
+      list.push({
+        hex: ac.hex,
+        callsign: ac.callsign,
+        lat: ac.lat,
+        lon: ac.lon,
+        alt_ft: ac.alt_ft,
+        alt_label: ac.alt_label,
+        gs_kt: ac.gs_kt,
+        track_deg: ac.track_deg,
+        vrate_fpm: ac.vrate_fpm,
+        squawk: ac.squawk,
+        rssi_dbfs: ac.rssi_dbfs,
+        dist_nm: distNm,
+        bearing_deg: bearing,
+        seen_s: Math.round(((nowMs - ac.lastSeenMs) / 1000) * 10) / 10,
+        messages: ac.messages,
+        category: ac.category,
+        trail: ac.trail,
+      });
+    }
+
+    list.sort((a, b) => {
+      if ((a.lat === null) !== (b.lat === null)) return a.lat === null ? 1 : -1;
+      return (a.dist_nm ?? 9999) - (b.dist_nm ?? 9999);
+    });
+
+    return {
+      running: this.running,
+      now: nowMs / 1000,
+      messages: this.totalMessages,
+      msg_rate: Math.round((this.msgTimestamps.length / 5.0) * 10) / 10,
+      aircraft_count: list.length,
+      with_pos_count: withPos,
+      aircraft: list,
+    };
+  }
+}
+
+// =============================================================================
+// Marine AIS Dual-Channel Decoder (960 kS/s centered @ 162.000 MHz -> AisSnapshot)
+// =============================================================================
+
+const AIS_SIXBIT =
+  '@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_ !"#$%&\'()*+,-./0123456789:;<=>?';
+
+function getBitsUnsigned(bits: Uint8Array, start: number, len: number): number {
+  let val = 0;
+  for (let i = 0; i < len; i++) {
+    val = (val << 1) | bits[start + i];
+  }
+  return val >>> 0;
+}
+
+function getBitsSigned(bits: Uint8Array, start: number, len: number): number {
+  let val = getBitsUnsigned(bits, start, len);
+  const signMask = 1 << (len - 1);
+  if (val & signMask) {
+    val -= 1 << len;
+  }
+  return val;
+}
+
+function getSixBitText(bits: Uint8Array, start: number, chars: number): string {
+  let out = '';
+  for (let i = 0; i < chars; i++) {
+    const code = getBitsUnsigned(bits, start + i * 6, 6);
+    out += AIS_SIXBIT[code] || ' ';
+  }
+  return out.replace(/@+/g, '').trim();
+}
+
+function classifyVessel(shiptype: number | null): VesselRecord['vessel_class'] {
+  if (shiptype === null) return 'other';
+  if (shiptype === 30) return 'fishing';
+  if ((shiptype >= 31 && shiptype <= 34) || shiptype === 50 || shiptype === 52) return 'tug_pilot';
+  if (shiptype === 36 || shiptype === 37) return 'pleasure';
+  if (shiptype >= 40 && shiptype <= 49) return 'hsc';
+  if (shiptype >= 60 && shiptype <= 69) return 'passenger';
+  if (shiptype >= 70 && shiptype <= 79) return 'cargo';
+  if (shiptype >= 80 && shiptype <= 89) return 'tanker';
+  return 'other';
+}
+
+function crc16HdlcOk(bytes: Uint8Array, len: number): boolean {
+  let crc = 0xffff;
+  for (let i = 0; i < len; i++) {
+    crc ^= bytes[i];
+    for (let b = 0; b < 8; b++) {
+      if (crc & 1) crc = (crc >>> 1) ^ 0x8408;
+      else crc >>>= 1;
+    }
+  }
+  return (crc ^ 0xffff) === 0xf0b8 || crc === 0xf0b8;
+}
+
+class HdlcPhaseTracker {
+  private prevNrzi = 1;
+  private ones = 0;
+  private shiftReg = 0;
+  private inFrame = false;
+  private frameBits = new Uint8Array(640);
+  private frameBitCount = 0;
+
+  pushSample(discVal: number, onPacket: (payloadBytes: Uint8Array, bitCount: number) => void): void {
+    const nrzi = discVal >= 0 ? 1 : 0;
+    const bit = nrzi === this.prevNrzi ? 1 : 0;
+    this.prevNrzi = nrzi;
+
+    this.shiftReg = ((this.shiftReg << 1) | bit) & 0xff;
+    if (this.shiftReg === 0x7e) {
+      if (this.inFrame && this.frameBitCount >= 120) {
+        const bitCount = this.frameBitCount - 7; // exclude trailing flag bits already pushed
+        if (bitCount >= 112 && bitCount % 8 === 0) {
+          const byteLen = bitCount >> 3;
+          const bytes = new Uint8Array(byteLen);
+          for (let i = 0; i < byteLen; i++) {
+            let b = 0;
+            for (let k = 0; k < 8; k++) {
+              b |= this.frameBits[i * 8 + k] << k; // LSB first in HDLC
+            }
+            bytes[i] = b;
+          }
+          if (crc16HdlcOk(bytes, byteLen)) {
+            onPacket(bytes.subarray(0, byteLen - 2), (byteLen - 2) * 8);
+          }
+        }
+      }
+      this.inFrame = true;
+      this.frameBitCount = 0;
+      this.ones = 0;
+      return;
+    }
+
+    if (!this.inFrame) return;
+
+    if (bit === 1) {
+      this.ones++;
+      if (this.ones > 6) {
+        // HDLC abort
+        this.inFrame = false;
+        this.frameBitCount = 0;
+        this.ones = 0;
+        return;
+      }
+      if (this.frameBitCount < this.frameBits.length) {
+        this.frameBits[this.frameBitCount++] = 1;
+      }
+    } else {
+      if (this.ones === 5) {
+        // Destuff stuffed zero
+        this.ones = 0;
+        return;
+      }
+      this.ones = 0;
+      if (this.frameBitCount < this.frameBits.length) {
+        this.frameBits[this.frameBitCount++] = 0;
+      }
+    }
+  }
+}
+
+class AisChannelDemod {
+  private readonly channelName: 'A' | 'B';
+  private ncoPhase = 0;
+  private readonly ncoStep: number;
+  private lp1 = new ComplexBiquad();
+  private lp2 = new ComplexBiquad();
+  private prevR = 1;
+  private prevI = 0;
+  private sampleIdx = 0;
+  private phases: HdlcPhaseTracker[];
+  private recentDedup = new Map<string, number>();
+
+  constructor(channelName: 'A' | 'B', offsetHz: number, iqRate = 960_000) {
+    this.channelName = channelName;
+    this.ncoStep = (-2.0 * Math.PI * offsetHz) / iqRate;
+    this.lp1.configureLowpass(48_000, iqRate);
+    this.lp2.configureLowpass(9_600, iqRate / 5);
+    this.phases = [
+      new HdlcPhaseTracker(),
+      new HdlcPhaseTracker(),
+      new HdlcPhaseTracker(),
+      new HdlcPhaseTracker(),
+      new HdlcPhaseTracker(),
+    ];
+  }
+
+  processBlock(
+    iqRe: Float32Array,
+    iqIm: Float32Array,
+    onFrame: (channel: 'A' | 'B', bits: Uint8Array, bitCount: number, signalDb: number) => void
+  ): void {
+    const n = iqRe.length;
+    let pwrSum = 0;
+    let pwrCount = 0;
+    let dec5Count = 0;
+    let d5R = 0;
+    let d5I = 0;
+    let dec4Count = 0;
+    let d4R = 0;
+    let d4I = 0;
+
+    for (let i = 0; i < n; i++) {
+      const c = Math.cos(this.ncoPhase);
+      const s = Math.sin(this.ncoPhase);
+      this.ncoPhase += this.ncoStep;
+      const mxR = iqRe[i] * c - iqIm[i] * s;
+      const mxI = iqRe[i] * s + iqIm[i] * c;
+
+      const [f1r, f1i] = this.lp1.processSample(mxR, mxI);
+      d5R += f1r;
+      d5I += f1i;
+      dec5Count++;
+      if (dec5Count < 5) continue;
+      dec5Count = 0;
+
+      const [f2r, f2i] = this.lp2.processSample(d5R * 0.2, d5I * 0.2);
+      d5R = 0;
+      d5I = 0;
+      d4R += f2r;
+      d4I += f2i;
+      dec4Count++;
+      if (dec4Count < 4) continue;
+      dec4Count = 0;
+
+      const sR = d4R * 0.25;
+      const sI = d4I * 0.25;
+      d4R = 0;
+      d4I = 0;
+      pwrSum += sR * sR + sI * sI;
+      pwrCount++;
+
+      const prodR = sR * this.prevR + sI * this.prevI;
+      const prodI = sI * this.prevR - sR * this.prevI;
+      this.prevR = sR;
+      this.prevI = sI;
+      const disc = Math.atan2(prodI, prodR);
+
+      const phaseIdx = this.sampleIdx % 5;
+      this.sampleIdx++;
+      const sigDb = Math.round(10 * Math.log10(pwrSum / Math.max(1, pwrCount) + 1e-12) * 10) / 10;
+
+      this.phases[phaseIdx].pushSample(disc, (payloadBytes, bitCount) => {
+        const key = Array.from(payloadBytes.subarray(0, 6)).join(',');
+        const now = Date.now();
+        const prev = this.recentDedup.get(key);
+        if (prev && now - prev < 150) return;
+        this.recentDedup.set(key, now);
+        if (this.recentDedup.size > 64) {
+          for (const [k, ts] of this.recentDedup.entries()) {
+            if (now - ts > 500) this.recentDedup.delete(k);
+          }
+        }
+        const bits = new Uint8Array(bitCount);
+        for (let bi = 0; bi < bitCount; bi++) {
+          bits[bi] = (payloadBytes[bi >> 3] >> (7 - (bi & 7))) & 1;
+        }
+        onFrame(this.channelName, bits, bitCount, sigDb);
+      });
+    }
+    this.ncoPhase = this.ncoPhase % (2.0 * Math.PI);
+  }
+}
+
+export class WebAisDecoder {
+  private refLat = 22.29;
+  private refLon = 114.17;
+  private chA = new AisChannelDemod('A', -25_000, 960_000);
+  private chB = new AisChannelDemod('B', 25_000, 960_000);
+  private vessels = new Map<string, VesselRecord & { lastSeenMs: number }>();
+  private msgCount = 0;
+  private running = false;
+
+  setReferenceLocation(lat: number, lon: number): void {
+    this.refLat = lat;
+    this.refLon = lon;
+  }
+
+  setRunning(running: boolean): void {
+    this.running = running;
+  }
+
+  processBuffer(raw: Uint8Array): void {
+    const n = raw.length >> 1;
+    if (n < 64) return;
+    const re = new Float32Array(n);
+    const im = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      re[i] = (raw[i * 2] - 127.5) / 128.0;
+      im[i] = (raw[i * 2 + 1] - 127.5) / 128.0;
+    }
+    const handle = (ch: 'A' | 'B', bits: Uint8Array, bitCount: number, signalDb: number) => {
+      this.ingestBits(ch, bits, bitCount, signalDb);
+    };
+    this.chA.processBlock(re, im, handle);
+    this.chB.processBlock(re, im, handle);
+  }
+
+  private ingestBits(channel: 'A' | 'B', bits: Uint8Array, bitCount: number, signalDb: number): void {
+    if (bitCount < 40) return;
+    const msgType = getBitsUnsigned(bits, 0, 6);
+    const mmsiNum = getBitsUnsigned(bits, 8, 30);
+    if (!mmsiNum) return;
+    const mmsi = String(mmsiNum).padStart(9, '0');
+    const nowMs = Date.now();
+    this.msgCount++;
+
+    let v = this.vessels.get(mmsi);
+    if (!v) {
+      v = {
+        mmsi,
+        imo: null,
+        shipname: null,
+        callsign: null,
+        shiptype: null,
+        shiptype_text: null,
+        vessel_class: 'other',
+        destination: null,
+        status_text: null,
+        eta: null,
+        draught_m: null,
+        length_m: null,
+        beam_m: null,
+        lat: null,
+        lon: null,
+        sog_kt: null,
+        cog_deg: null,
+        heading_deg: null,
+        channel,
+        signal_db: signalDb,
+        dist_nm: null,
+        msg_count: 0,
+        age_s: 0,
+        trail: [],
+        lastSeenMs: nowMs,
+      };
+      this.vessels.set(mmsi, v);
+    }
+
+    v.msg_count++;
+    v.lastSeenMs = nowMs;
+    v.channel = channel;
+    v.signal_db = signalDb;
+
+    const applyPos = (lonRaw: number, latRaw: number) => {
+      const lon = lonRaw / 600_000.0;
+      const lat = latRaw / 600_000.0;
+      if (lat >= -90 && lat <= 90 && lon >= -180 && lon <= 180 && !(lat === 0 && lon === 0)) {
+        v!.lat = Math.round(lat * 100000) / 100000;
+        v!.lon = Math.round(lon * 100000) / 100000;
+        v!.dist_nm = Math.round(haversineNm(this.refLat, this.refLon, lat, lon) * 10) / 10;
+        const last = v!.trail[v!.trail.length - 1];
+        if (!last || Math.abs(last[0] - v!.lat) > 0.0002 || Math.abs(last[1] - v!.lon) > 0.0002) {
+          v!.trail.push([v!.lat, v!.lon]);
+          if (v!.trail.length > 60) v!.trail.shift();
+        }
+      }
+    };
+
+    if ((msgType === 1 || msgType === 2 || msgType === 3) && bitCount >= 168) {
+      const sogRaw = getBitsUnsigned(bits, 50, 10);
+      if (sogRaw < 1023) v.sog_kt = Math.round((sogRaw / 10) * 10) / 10;
+      const lonRaw = getBitsSigned(bits, 61, 28);
+      const latRaw = getBitsSigned(bits, 89, 27);
+      applyPos(lonRaw, latRaw);
+      const cogRaw = getBitsUnsigned(bits, 116, 12);
+      if (cogRaw < 3600) v.cog_deg = Math.round((cogRaw / 10) * 10) / 10;
+      const hdg = getBitsUnsigned(bits, 128, 9);
+      if (hdg < 360) v.heading_deg = hdg;
+    } else if (msgType === 5 && bitCount >= 424) {
+      const imo = getBitsUnsigned(bits, 40, 30);
+      if (imo > 0) v.imo = imo;
+      const cs = getSixBitText(bits, 70, 7);
+      if (cs) v.callsign = cs;
+      const name = getSixBitText(bits, 112, 20);
+      if (name) v.shipname = name;
+      const st = getBitsUnsigned(bits, 232, 8);
+      v.shiptype = st;
+      v.vessel_class = classifyVessel(st);
+      const bow = getBitsUnsigned(bits, 240, 9);
+      const stern = getBitsUnsigned(bits, 249, 9);
+      const port = getBitsUnsigned(bits, 258, 6);
+      const stbd = getBitsUnsigned(bits, 264, 6);
+      if (bow + stern > 0) v.length_m = bow + stern;
+      if (port + stbd > 0) v.beam_m = port + stbd;
+      const draught = getBitsUnsigned(bits, 294, 8);
+      if (draught > 0) v.draught_m = Math.round((draught / 10) * 10) / 10;
+      const dest = getSixBitText(bits, 302, 20);
+      if (dest) v.destination = dest;
+    } else if ((msgType === 18 || msgType === 19) && bitCount >= 168) {
+      const sogRaw = getBitsUnsigned(bits, 46, 10);
+      if (sogRaw < 1023) v.sog_kt = Math.round((sogRaw / 10) * 10) / 10;
+      const lonRaw = getBitsSigned(bits, 57, 28);
+      const latRaw = getBitsSigned(bits, 85, 27);
+      applyPos(lonRaw, latRaw);
+      const cogRaw = getBitsUnsigned(bits, 112, 12);
+      if (cogRaw < 3600) v.cog_deg = Math.round((cogRaw / 10) * 10) / 10;
+      const hdg = getBitsUnsigned(bits, 124, 9);
+      if (hdg < 360) v.heading_deg = hdg;
+      if (msgType === 19 && bitCount >= 312) {
+        const name = getSixBitText(bits, 143, 20);
+        if (name) v.shipname = name;
+        const st = getBitsUnsigned(bits, 263, 8);
+        v.shiptype = st;
+        v.vessel_class = classifyVessel(st);
+      }
+    } else if (msgType === 24 && bitCount >= 160) {
+      const part = getBitsUnsigned(bits, 38, 2);
+      if (part === 0) {
+        const name = getSixBitText(bits, 40, 20);
+        if (name) v.shipname = name;
+      } else if (part === 1 && bitCount >= 168) {
+        const st = getBitsUnsigned(bits, 40, 8);
+        v.shiptype = st;
+        v.vessel_class = classifyVessel(st);
+        const cs = getSixBitText(bits, 90, 7);
+        if (cs) v.callsign = cs;
+      }
+    }
+  }
+
+  snapshot(): AisSnapshot {
+    const nowMs = Date.now();
+    for (const [mmsi, v] of this.vessels.entries()) {
+      if (nowMs - v.lastSeenMs > 1_800_000) {
+        this.vessels.delete(mmsi);
+      }
+    }
+
+    const list: VesselRecord[] = [];
+    let withPos = 0;
+    for (const v of this.vessels.values()) {
+      if (v.lat !== null && v.lon !== null) withPos++;
+      const { lastSeenMs, ...rest } = v;
+      list.push({
+        ...rest,
+        age_s: Math.round((Math.max(0, nowMs - lastSeenMs) / 1000) * 10) / 10,
+      });
+    }
+
+    list.sort((a, b) => {
+      if ((a.lat === null) !== (b.lat === null)) return a.lat === null ? 1 : -1;
+      return (a.dist_nm ?? 9999) - (b.dist_nm ?? 9999);
+    });
+
+    return {
+      running: this.running,
+      now: nowMs / 1000,
+      messages: this.msgCount,
+      vessel_count: list.length,
+      with_pos_count: withPos,
+      channels: ['161.975 MHz (87B/A)', '162.025 MHz (88B/B)'],
+      vessels: list,
+    };
+  }
+}
+
+// =============================================================================
+// GPS L1 C/A PRN 1..32 Gold-code FFT Acquisition (1575.42 MHz @ 2.048 MS/s)
+// =============================================================================
+
+export const GPS_L1_HZ = 1_575_420_000;
+export const GPS_SAMPLE_RATE = 2_048_000;
+
+const G2_TAPS: Record<number, [number, number]> = {
+  1: [2, 6], 2: [3, 7], 3: [4, 8], 4: [5, 9], 5: [1, 9], 6: [2, 10], 7: [1, 8], 8: [2, 9],
+  9: [3, 10], 10: [2, 3], 11: [3, 4], 12: [5, 6], 13: [6, 7], 14: [7, 8], 15: [8, 9], 16: [9, 10],
+  17: [1, 4], 18: [2, 5], 19: [3, 6], 20: [4, 7], 21: [5, 8], 22: [6, 9], 23: [1, 3], 24: [4, 6],
+  25: [5, 7], 26: [6, 8], 27: [7, 9], 28: [8, 10], 29: [1, 6], 30: [2, 7], 31: [3, 8], 32: [4, 9],
+};
+
+interface PrnFftConj {
+  re: Float32Array;
+  im: Float32Array;
+}
+
+const PRN_FFT_CONJ: Map<number, PrnFftConj> = (() => {
+  const map = new Map<number, PrnFftConj>();
+  for (let prn = 1; prn <= 32; prn++) {
+    const [t1, t2] = G2_TAPS[prn];
+    const g1 = new Uint8Array(10).fill(1);
+    const g2 = new Uint8Array(10).fill(1);
+    const chips = new Float32Array(1023);
+    for (let idx = 0; idx < 1023; idx++) {
+      const cG1 = g1[9];
+      const cG2 = g2[t1 - 1] ^ g2[t2 - 1];
+      chips[idx] = cG1 ^ cG2 ? -1.0 : 1.0;
+
+      const fb1 = g1[2] ^ g1[9];
+      for (let k = 9; k > 0; k--) g1[k] = g1[k - 1];
+      g1[0] = fb1;
+
+      const fb2 = g2[1] ^ g2[2] ^ g2[5] ^ g2[7] ^ g2[8] ^ g2[9];
+      for (let k = 9; k > 0; k--) g2[k] = g2[k - 1];
+      g2[0] = fb2;
+    }
+
+    const re = new Float32Array(2048);
+    const im = new Float32Array(2048);
+    for (let i = 0; i < 2048; i++) {
+      re[i] = chips[Math.floor((i * 1023) / 2048)];
+    }
+    fft(re, im, false);
+    for (let i = 0; i < 2048; i++) {
+      im[i] = -im[i];
+    }
+    map.set(prn, { re, im });
+  }
+  return map;
+})();
+
+export async function acquireGpsL1Snapshot(
+  raw: Uint8Array,
+  biasT: boolean,
+  ecoMode: boolean,
+  running: boolean
+): Promise<GpsSnapshot> {
+  const epochLen = 2048;
+  const totalSamples = raw.length >> 1;
+  const nEpochs = Math.min(ecoMode ? 4 : 8, Math.floor(totalSamples / epochLen));
+  if (nEpochs < 1) {
+    throw new Error('Insufficient IQ samples for GPS L1 acquisition');
+  }
+
+  const usedSamples = nEpochs * epochLen;
+  const iqRe = new Float32Array(usedSamples);
+  const iqIm = new Float32Array(usedSamples);
+  let meanI = 0;
+  let meanQ = 0;
+  for (let i = 0; i < usedSamples; i++) {
+    const r = (raw[i * 2] - 127.5) / 128.0;
+    const q = (raw[i * 2 + 1] - 127.5) / 128.0;
+    iqRe[i] = r;
+    iqIm[i] = q;
+    meanI += r;
+    meanQ += q;
+  }
+  meanI /= usedSamples;
+  meanQ /= usedSamples;
+  let varI = 0;
+  for (let i = 0; i < usedSamples; i++) {
+    iqRe[i] -= meanI;
+    iqIm[i] -= meanQ;
+    varI += iqRe[i] * iqRe[i];
+  }
+  const noiseStd = Math.round(Math.sqrt(varI / usedSamples) * 10000) / 10000;
+
+  // 64-bin L1 spectral profile
+  const specN = 64;
+  const spWin = makeHannWindow(specN).win;
+  const spRe = new Float32Array(specN);
+  const spIm = new Float32Array(specN);
+  for (let i = 0; i < specN; i++) {
+    spRe[i] = iqRe[i] * spWin[i];
+    spIm[i] = iqIm[i] * spWin[i];
+  }
+  fft(spRe, spIm, false);
+  const l1Spectrum = new Array<number>(specN);
+  for (let k = 0; k < specN; k++) {
+    const shifted = (k + 32) % specN;
+    const mag = Math.hypot(spRe[k], spIm[k]) / specN;
+    const db = 10 * Math.log10(mag * mag + 1e-12);
+    l1Spectrum[shifted] = Math.round(Math.max(0, Math.min(1, (db + 70.0) / 60.0)) * 1000) / 1000;
+  }
+
+  const dopplers: number[] = [];
+  if (ecoMode) {
+    for (let f = -4000; f <= 4000; f += 1000) dopplers.push(f);
+  } else {
+    for (let f = -5000; f <= 5000; f += 500) dopplers.push(f);
+  }
+
+  // Precompute carrier-stripped FFTs for each doppler & epoch
+  const dopplerEpochRe: Float32Array[][] = [];
+  const dopplerEpochIm: Float32Array[][] = [];
+  for (let d = 0; d < dopplers.length; d++) {
+    const fD = dopplers[d];
+    const dStep = (-2.0 * Math.PI * fD) / GPS_SAMPLE_RATE;
+    const epReList: Float32Array[] = [];
+    const epImList: Float32Array[] = [];
+    for (let e = 0; e < nEpochs; e++) {
+      const re = new Float32Array(epochLen);
+      const im = new Float32Array(epochLen);
+      const base = e * epochLen;
+      for (let k = 0; k < epochLen; k++) {
+        const ang = dStep * k;
+        const c = Math.cos(ang);
+        const s = Math.sin(ang);
+        re[k] = iqRe[base + k] * c - iqIm[base + k] * s;
+        im[k] = iqRe[base + k] * s + iqIm[base + k] * c;
+      }
+      fft(re, im, false);
+      epReList.push(re);
+      epImList.push(im);
+    }
+    dopplerEpochRe.push(epReList);
+    dopplerEpochIm.push(epImList);
+  }
+
+  const prodRe = new Float32Array(epochLen);
+  const prodIm = new Float32Array(epochLen);
+  const metricVec = new Float32Array(epochLen);
+  const threshold = ecoMode ? 3.6 : 3.2;
+  const satellites: GpsSatellite[] = [];
+
+  for (let prn = 1; prn <= 32; prn++) {
+    const conj = PRN_FFT_CONJ.get(prn)!;
+    let bestMetric = 0;
+    let bestDoppler = 0;
+    let bestPhase = 0;
+
+    for (let d = 0; d < dopplers.length; d++) {
+      metricVec.fill(0);
+      for (let e = 0; e < nEpochs; e++) {
+        const dRe = dopplerEpochRe[d][e];
+        const dIm = dopplerEpochIm[d][e];
+        for (let k = 0; k < epochLen; k++) {
+          prodRe[k] = dRe[k] * conj.re[k] - dIm[k] * conj.im[k];
+          prodIm[k] = dRe[k] * conj.im[k] + dIm[k] * conj.re[k];
+        }
+        fft(prodRe, prodIm, true);
+        for (let k = 0; k < epochLen; k++) {
+          metricVec[k] += prodRe[k] * prodRe[k] + prodIm[k] * prodIm[k];
+        }
+      }
+
+      let peakIdx = 0;
+      let peakVal = 0;
+      let sumVal = 0;
+      for (let k = 0; k < epochLen; k++) {
+        const v = metricVec[k] / nEpochs;
+        sumVal += v;
+        if (v > peakVal) {
+          peakVal = v;
+          peakIdx = k;
+        }
+      }
+      const meanVal = sumVal / epochLen + 1e-12;
+      const ratio = peakVal / meanVal;
+      if (ratio > bestMetric) {
+        bestMetric = ratio;
+        bestDoppler = dopplers[d];
+        bestPhase = peakIdx;
+      }
+    }
+
+    satellites.push({
+      prn,
+      snr_ratio: Math.round(bestMetric * 100) / 100,
+      doppler_hz: bestDoppler,
+      code_phase: bestPhase,
+      detected: bestMetric >= threshold,
+    });
+
+    if (prn % 4 === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+  }
+
+  satellites.sort((a, b) => {
+    if (a.detected !== b.detected) return a.detected ? -1 : 1;
+    if (b.snr_ratio !== a.snr_ratio) return b.snr_ratio - a.snr_ratio;
+    return a.prn - b.prn;
+  });
+
+  const detected = satellites.filter((s) => s.detected).length;
+  let fixStatus = '';
+  let note = '';
+  if (detected >= 4) {
+    fixStatus = `Acquired ${detected} GPS L1 PRNs (nav ready)`;
+    note = '4+ GPS L1 satellites acquired on 1575.42 MHz.';
+  } else if (detected > 0) {
+    fixStatus = `Weak lock (${detected} PRN${detected !== 1 ? 's' : ''})`;
+    note = 'Move active GPS antenna closer to open sky (4+ PRNs needed for 3D fix).';
+  } else if (!biasT) {
+    fixStatus = '0 SVs (Bias-T is off)';
+    note =
+      'V4L tuned cleanly to 1575.42 MHz, but passive dipole / unpowered LNA cannot see -130 dBm GPS. Connect an active GPS patch antenna and enable Bias-T, or use Browser GPS on the map.';
+  } else {
+    fixStatus = '0 SVs acquired indoors';
+    note =
+      'Bias-T is on, but no GPS L1 PRNs cleared threshold. Place the active GPS patch outdoors with clear sky view.';
+  }
+
+  return {
+    running,
+    scanning: false,
+    timestamp: Date.now() / 1000,
+    center_hz: GPS_L1_HZ,
+    detected_count: detected,
+    noise_floor_std: noiseStd,
+    bias_t_enabled: biasT,
+    fix_status: fixStatus,
+    note,
+    l1_spectrum: l1Spectrum,
+    satellites,
+  };
+}
+
+// =============================================================================
+// FM Band Scanner FFT Helper (2.4 MS/s hops across 87.5-108.0 MHz)
+// =============================================================================
+
+export function measureFmHopPower(
+  raw: Uint8Array,
+  centerHz: number,
+  sampleRate: number,
+  targetFreqsHz: number[],
+  outMap: Record<number, number>
+): void {
+  const nFft = 4096;
+  const totalIq = Math.min(nFft * 8, raw.length >> 1);
+  const nSegs = Math.floor(totalIq / nFft);
+  if (nSegs < 1) return;
+
+  let meanI = 0;
+  let meanQ = 0;
+  for (let i = 0; i < nSegs * nFft; i++) {
+    meanI += (raw[i * 2] - 127.5) / 128.0;
+    meanQ += (raw[i * 2 + 1] - 127.5) / 128.0;
+  }
+  meanI /= nSegs * nFft;
+  meanQ /= nSegs * nFft;
+
+  const { win, norm } = makeHannWindow(nFft);
+  const re = new Float32Array(nFft);
+  const im = new Float32Array(nFft);
+  const pwrAvg = new Float32Array(nFft);
+  const half = nFft >> 1;
+
+  for (let s = 0; s < nSegs; s++) {
+    const base = s * nFft;
+    for (let k = 0; k < nFft; k++) {
+      const idx = base + k;
+      re[k] = ((raw[idx * 2] - 127.5) / 128.0 - meanI) * win[k];
+      im[k] = ((raw[idx * 2 + 1] - 127.5) / 128.0 - meanQ) * win[k];
+    }
+    fft(re, im, false);
+    const invNormSq = 1.0 / (norm * norm);
+    for (let k = 0; k < nFft; k++) {
+      const shifted = (k + half) % nFft;
+      pwrAvg[shifted] += (re[k] * re[k] + im[k] * im[k]) * invNormSq;
+    }
+  }
+
+  const pwrDb = new Float32Array(nFft);
+  for (let k = 0; k < nFft; k++) {
+    pwrDb[k] = 10 * Math.log10(pwrAvg[k] / nSegs + 1e-12);
+  }
+
+  const binHz = sampleRate / nFft;
+  for (const fHz of targetFreqsHz) {
+    if (Math.abs(fHz - centerHz) <= 1_050_000) {
+      let peakDb = -120;
+      for (let k = 0; k < nFft; k++) {
+        const binFreq = centerHz + (k - half) * binHz;
+        if (Math.abs(binFreq - fHz) <= 95_000) {
+          if (pwrDb[k] > peakDb) peakDb = pwrDb[k];
+        }
+      }
+      const rounded = Math.round(peakDb * 10) / 10;
+      if (outMap[fHz] === undefined || rounded > outMap[fHz]) {
+        outMap[fHz] = rounded;
+      }
+    }
+  }
+}

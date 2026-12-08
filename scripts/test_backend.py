@@ -222,11 +222,16 @@ def test_relay_hub_host_and_client_flow() -> None:
     offline = client.get("/api/status").json()
     assert offline["relay_mode"] is True
     assert offline["host_online"] is False
+    assert offline["usb_conflict"] == "host_offline"
 
     no_host = client.post("/api/mode/adsb", json={})
     assert no_host.status_code == 503
 
     with client.websocket_connect("/ws/host?name=MacBook-V4L") as host_ws:
+        host_ws.send_json({"type": "ping"})
+        pong = host_ws.receive_json()
+        assert pong == {"type": "pong"}
+
         host_ws.send_json(
             {
                 "type": "status",
@@ -256,6 +261,48 @@ def test_relay_hub_host_and_client_flow() -> None:
         assert online["host_online"] is True
         assert online["host_name"] == "MacBook-V4L"
         assert online["mode"] == "adsb"
+        assert online["antenna_coach"]["id"] == "adsb"
 
         snap = client.get("/api/adsb/snapshot").json()
         assert snap["aircraft_count"] == 1
+
+    after_close = client.get("/api/status").json()
+    assert after_close["host_online"] is False
+    assert after_close["usb_conflict"] == "host_offline"
+    assert client.get("/api/adsb/snapshot").json()["running"] is False
+
+    # Verify server-side FM scan enrichment from browser/lightweight hoster
+    import asyncio
+    import json
+    import httpx
+    from backend.relay_server import hub
+
+    class _FakeHostWs:
+        async def send_text(self, text: str) -> None:
+            msg = json.loads(text)
+            if msg.get("type") == "cmd" and msg.get("path") == "/api/radio/scan-fm":
+                hub.resolve_command(
+                    {
+                        "type": "cmd_res",
+                        "id": msg["id"],
+                        "status": 200,
+                        "body": {"scanned_count": 1, "measured_db": {"94800000": -18.5}},
+                    }
+                )
+
+    async def _run_scan_check() -> None:
+        hub.host_ws = _FakeHostWs()  # type: ignore[assignment]
+        hub.latest_status = {"mode": "idle", "user_lat": 22.3193, "user_lon": 114.1694}
+        try:
+            transport = httpx.ASGITransport(app=relay_app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
+                scan_res = await ac.post("/api/radio/scan-fm")
+                assert scan_res.status_code == 200
+                scan_json = scan_res.json()
+                assert scan_json["scanned_count"] == 1
+                assert len(scan_json["fm_networks"]) >= 14
+        finally:
+            hub.host_ws = None
+            hub.latest_status = None
+
+    asyncio.run(_run_scan_check())

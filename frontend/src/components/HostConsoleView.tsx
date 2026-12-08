@@ -11,6 +11,7 @@ import {
   Users,
 } from 'lucide-react';
 import { HardwareStatus } from '../types';
+import { BrowserHostUiState } from '../webusb/browserHostEngine';
 
 interface HostConsoleViewProps {
   status: HardwareStatus | null;
@@ -19,6 +20,10 @@ interface HostConsoleViewProps {
   onReleaseDongle: () => void;
   onToggleEcoMode: (enable: boolean) => Promise<void>;
   coachNode: React.ReactNode;
+  webUsbSupported: boolean;
+  browserHostState: BrowserHostUiState;
+  onStartBrowserHost: () => void;
+  onStopBrowserHost: () => void;
 }
 
 function formatFrequency(hz: number | null | undefined, mode: string): string {
@@ -36,6 +41,10 @@ export const HostConsoleView: React.FC<HostConsoleViewProps> = ({
   onReleaseDongle,
   onToggleEcoMode,
   coachNode,
+  webUsbSupported,
+  browserHostState,
+  onStartBrowserHost,
+  onStopBrowserHost,
 }) => {
   const [copied, setCopied] = useState(false);
   const [copiedCmd, setCopiedCmd] = useState(false);
@@ -113,10 +122,20 @@ export const HostConsoleView: React.FC<HostConsoleViewProps> = ({
             <div className="text-[15px] font-semibold text-[#ededed] flex items-center gap-2">
               <span
                 className={`w-2.5 h-2.5 rounded-full ${
-                  status?.dongle_connected ? 'bg-[#4cc38a]' : 'bg-[#e5484d]'
+                  status?.relay_mode && !status?.host_online
+                    ? 'bg-[#d99b26]'
+                    : status?.dongle_connected
+                      ? 'bg-[#4cc38a]'
+                      : 'bg-[#e5484d]'
                 }`}
               />
-              <span>{status?.dongle_connected ? 'V4L Connected' : 'Disconnected'}</span>
+              <span>
+                {status?.relay_mode && !status?.host_online
+                  ? 'Waiting for Hoster'
+                  : status?.dongle_connected
+                    ? 'V4L Connected'
+                    : 'Disconnected'}
+              </span>
             </div>
             <div className="text-[12px] text-[#85858b] truncate">
               {status?.dongle_name || 'RTL-SDR Blog V4L (R828S)'}
@@ -158,18 +177,76 @@ export const HostConsoleView: React.FC<HostConsoleViewProps> = ({
           </div>
         </div>
 
+        {/* Browser WebUSB Hoster (when on Relay Hub) */}
+        {status?.relay_mode && (
+          <div className="rounded-[14px] bg-[#141415] border border-[#38a3b8]/35 p-5 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-1 min-w-0">
+              <div className="flex items-center gap-2">
+                <Usb className="w-4 h-4 text-[#38a3b8]" />
+                <h2 className="text-[15px] font-semibold text-[#ededed]">
+                  Browser USB Hoster (No Terminal Needed)
+                </h2>
+              </div>
+              {browserHostState.status === 'hosting' ? (
+                <p className="text-[13px] text-[#4cc38a]">
+                  Hosting {browserHostState.deviceName || 'RTL-SDR Blog V4L'} directly from this
+                  browser tab — stops automatically when you close this tab.
+                </p>
+              ) : webUsbSupported ? (
+                <p className="text-[13px] text-[#a1a1a6]">
+                  Plug your RTL-SDR Blog V4L into this computer and connect it via Chrome/Edge
+                  WebUSB. No ./start.sh command required.
+                </p>
+              ) : (
+                <p className="text-[13px] text-[#d99b26]">
+                  WebUSB is unavailable in this browser. Open this page in Chrome, Edge, Brave, or
+                  Arc to host directly from the browser.
+                </p>
+              )}
+              {browserHostState.error && (
+                <p className="text-[12px] text-[#e5484d]">{browserHostState.error}</p>
+              )}
+            </div>
+
+            {browserHostState.status === 'hosting' ? (
+              <button
+                type="button"
+                onClick={onStopBrowserHost}
+                className="h-9 px-4 rounded-[9px] inline-flex items-center gap-2 text-[13px] font-semibold bg-[#e5484d]/15 hover:bg-[#e5484d]/25 text-[#e5484d] border border-[#e5484d]/35 cursor-pointer whitespace-nowrap"
+              >
+                <Power className="w-4 h-4" />
+                <span>Stop Hosting &amp; Release USB</span>
+              </button>
+            ) : webUsbSupported ? (
+              <button
+                type="button"
+                onClick={onStartBrowserHost}
+                disabled={browserHostState.status === 'connecting'}
+                className="h-9 px-4 rounded-[9px] inline-flex items-center gap-2 text-[13px] font-semibold bg-[#38a3b8] hover:bg-[#47b6cc] text-[#0f0f10] cursor-pointer whitespace-nowrap disabled:opacity-60"
+              >
+                <Usb className="w-4 h-4 stroke-[1.8]" />
+                <span>
+                  {browserHostState.status === 'connecting'
+                    ? 'Connecting USB...'
+                    : 'Connect USB V4L in Browser'}
+                </span>
+              </button>
+            ) : null}
+          </div>
+        )}
+
         {/* Share URL + Quick Host Controls */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
           <div className="lg:col-span-2 rounded-[14px] bg-[#141415] border border-[#ededed]/[0.08] p-5 space-y-4">
             <div className="space-y-1">
               <h2 className="text-[15px] font-semibold text-[#ededed]">
-                {status?.relay_mode ? 'Relay Hub Bridge' : 'Connect from Client'}
+                {status?.relay_mode ? 'Portable / Headless Server CLI (Optional)' : 'Connect from Client'}
               </h2>
               <p className="text-[13px] text-[#a1a1a6]">
                 {status?.relay_mode
                   ? status.host_online
                     ? `Hoster "${status.host_name || 'V4L Hoster'}" is streaming live to this relay hub. Open this URL on any phone or browser as Client.`
-                    : 'Run this command on the Mac or Pi where your RTL-SDR Blog V4L is plugged in to stream it to this Relay Hub:'
+                    : 'For a portable headless server (e.g. Raspberry Pi) later, run this command where the V4L is plugged in:'
                   : 'Open this URL on your iPhone, iPad, or another browser and select Client to control ADS-B, AIS, Radio & Audio remotely.'}
               </p>
             </div>
