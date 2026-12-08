@@ -1033,6 +1033,21 @@ export class BrowserHostEngine {
         return { status: 200, body: this.statusSnapshot() };
       }
 
+      if (path === '/api/hardware/resume') {
+        this.releasedForSdrpp = false;
+        this.usbConflict = null;
+        this.lastError = null;
+        this.broadcastStatus();
+        return { status: 200, body: this.statusSnapshot() };
+      }
+
+      if (path.startsWith('/api/mode/') && this.releasedForSdrpp) {
+        return {
+          status: 409,
+          body: { detail: 'SDR is paused — press Resume to start receiving.' },
+        };
+      }
+
       if (path === '/api/mode/adsb') {
         const reqGain = typeof body.gain_db === 'number' ? body.gain_db : undefined;
         const reqBias = typeof body.bias_t === 'boolean' ? body.bias_t : undefined;

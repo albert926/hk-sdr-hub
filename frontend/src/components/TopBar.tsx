@@ -35,6 +35,7 @@ interface TopBarProps {
   onGainCommit: (v: number) => void;
   onSelectMode: (mode: 'adsb' | 'ais' | 'radio' | 'gps') => void;
   onReleaseDongle: () => void;
+  onResume: () => void;
   onToggleBiasT: (enable: boolean) => Promise<void>;
   onToggleEcoMode: (enable: boolean) => Promise<void>;
   onRetry: () => void;
@@ -57,6 +58,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onGainCommit,
   onSelectMode,
   onReleaseDongle,
+  onResume,
   onToggleBiasT,
   onToggleEcoMode,
   onRetry,
@@ -264,7 +266,7 @@ export const TopBar: React.FC<TopBarProps> = ({
                 if (isRunning) {
                   onReleaseDongle();
                 } else {
-                  onSelectMode(viewMode);
+                  onResume();
                 }
               }}
               title={isRunning ? 'Pause SDR & waterfall to cool down' : 'Resume SDR receiver'}
@@ -510,7 +512,7 @@ export const TopBar: React.FC<TopBarProps> = ({
               {!conflict &&
                 !(status?.relay_mode && !status?.host_online) &&
                 status?.released_for_sdrpp &&
-                'Dongle released for SDR++ — select any mode above to reclaim it'}
+                'SDR & backend paused — dongle idle to stay cool. Press Resume to start receiving.'}
             </span>
           </div>
           {(conflict === 'host_offline' || (status?.relay_mode && !status?.host_online)) ? (
@@ -532,14 +534,23 @@ export const TopBar: React.FC<TopBarProps> = ({
                 Retry
               </button>
             )
+          ) : conflict ? (
+            <button
+              type="button"
+              onClick={onRetry}
+              className="h-7 px-3 rounded-lg text-[12px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border)] shrink-0 cursor-pointer"
+            >
+              Retry
+            </button>
           ) : (
-            conflict && (
+            status?.released_for_sdrpp && (
               <button
                 type="button"
-                onClick={onRetry}
-                className="h-7 px-3 rounded-lg text-[12px] font-medium bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border)] shrink-0 cursor-pointer"
+                onClick={onResume}
+                disabled={busyMode !== null}
+                className="h-7 px-3 rounded-lg text-[12px] font-semibold bg-[var(--hk-accent)] text-[var(--hk-accent-fg)] shrink-0 cursor-pointer disabled:opacity-60"
               >
-                Retry
+                Resume
               </button>
             )
           )}

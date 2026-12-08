@@ -107,6 +107,10 @@ export const api = {
     requestJson<HardwareStatus>('/api/hardware/release', {
       method: 'POST',
     }),
+  resumeDongle: () =>
+    requestJson<HardwareStatus>('/api/hardware/resume', {
+      method: 'POST',
+    }),
   enrichAircraft: (hex: string, callsign?: string | null) => {
     const qs = callsign ? `?callsign=${encodeURIComponent(callsign)}` : '';
     return requestJson<AircraftEnrichment>(`/api/enrich/aircraft/${encodeURIComponent(hex)}${qs}`);

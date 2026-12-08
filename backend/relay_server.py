@@ -388,6 +388,11 @@ async def relay_release(request: Request) -> JSONResponse:
     return await _relay_post("/api/hardware/release", request)
 
 
+@app.post("/api/hardware/resume")
+async def relay_resume(request: Request) -> JSONResponse:
+    return await _relay_post("/api/hardware/resume", request)
+
+
 @app.websocket("/ws/host")
 async def ws_host(websocket: WebSocket) -> None:
     """Outbound tunnel from the Hoster device holding the RTL-SDR Blog V4L."""

@@ -214,6 +214,14 @@ def test_api_location_eco_and_biast_guard() -> None:
     assert rel.status_code == 200
     assert rel.json()["released_for_sdrpp"] is True
 
+    # While paused, mode transitions must be rejected until explicit resume
+    blocked = client.post("/api/mode/adsb", json={})
+    assert blocked.status_code == 409
+
+    res = client.post("/api/hardware/resume")
+    assert res.status_code == 200
+    assert res.json()["released_for_sdrpp"] is False
+
 
 def test_relay_hub_host_and_client_flow() -> None:
     from backend.relay_server import app as relay_app

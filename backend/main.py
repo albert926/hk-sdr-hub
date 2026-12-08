@@ -444,6 +444,11 @@ async def release_dongle() -> Dict[str, Any]:
     return await hw.release_for_sdrpp()
 
 
+@app.post("/api/hardware/resume")
+async def resume_dongle() -> Dict[str, Any]:
+    return await hw.resume_from_pause()
+
+
 @app.get("/api/adsb/snapshot")
 async def get_adsb_snapshot() -> Dict[str, Any]:
     return adsb.snapshot()

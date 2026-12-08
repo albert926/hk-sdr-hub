@@ -251,11 +251,21 @@ export const App: React.FC = () => {
     [isLocalBrowserHost]
   );
 
+  const isPaused = Boolean(status?.mode === 'idle' && status?.released_for_sdrpp);
+
   const handleSelectMode = useCallback(
-    async (mode: 'adsb' | 'ais' | 'radio' | 'gps') => {
+    async (mode: 'adsb' | 'ais' | 'radio' | 'gps', forceResume = false) => {
       setViewMode(mode);
+      if (isPaused && !forceResume) {
+        return;
+      }
       setBusyMode(mode);
       try {
+        if (forceResume && isPaused) {
+          await callControl('/api/hardware/resume', {}, () => api.resumeDongle()).catch(
+            () => undefined
+          );
+        }
         if (mode === 'adsb') {
           const next = await callControl('/api/mode/adsb', {}, () => api.startAdsb());
           setStatus(next);
@@ -303,6 +313,7 @@ export const App: React.FC = () => {
     [
       callControl,
       isLocalBrowserHost,
+      isPaused,
       status?.active_freq_hz,
       status?.radio_mode,
       status?.bandwidth_hz,
@@ -412,6 +423,9 @@ export const App: React.FC = () => {
     preset_name?: string | null;
   }) => {
     setViewMode('radio');
+    if (isPaused) {
+      return;
+    }
     await playerRef.current?.ensureAudioReady();
     try {
       const next = await callControl('/api/mode/radio', params, () => api.tuneRadio(params));
@@ -606,9 +620,10 @@ export const App: React.FC = () => {
           void handleSelectMode(mode);
         }}
         onReleaseDongle={handleReleaseDongle}
+        onResume={() => void handleSelectMode(viewMode, true)}
         onToggleBiasT={handleToggleBiasT}
         onToggleEcoMode={handleToggleEcoMode}
-        onRetry={() => void handleSelectMode(viewMode)}
+        onRetry={() => void handleSelectMode(viewMode, true)}
         webUsbSupported={webUsbSupported}
         browserHostState={browserHostState}
         onStartBrowserHost={() => void handleStartBrowserHost()}
@@ -637,7 +652,7 @@ export const App: React.FC = () => {
               <AdsbView
                 status={status}
                 snapshot={adsbSnap}
-                onStartAdsb={() => void handleSelectMode('adsb')}
+                onStartAdsb={() => void handleSelectMode('adsb', true)}
                 onLocateDevice={handleLocateDevice}
                 onLocateV4lGps={() => void handleLocateV4lGps()}
                 gpsBusy={gpsBusy}
@@ -649,7 +664,7 @@ export const App: React.FC = () => {
               <AisView
                 status={status}
                 snapshot={aisSnap}
-                onStartAis={() => void handleSelectMode('ais')}
+                onStartAis={() => void handleSelectMode('ais', true)}
                 onLocateDevice={handleLocateDevice}
                 onLocateV4lGps={() => void handleLocateV4lGps()}
                 gpsBusy={gpsBusy}
@@ -694,7 +709,7 @@ export const App: React.FC = () => {
                 status={status}
                 gps={gpsSnap}
                 scanning={gpsBusy || gpsSnap.scanning}
-                onStartGpsScan={() => void handleSelectMode('gps')}
+                onStartGpsScan={() => void handleSelectMode('gps', true)}
                 onUseBrowserLocation={handleLocateDevice}
                 coachNode={coachNode}
               />

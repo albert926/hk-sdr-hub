@@ -8,6 +8,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable, Coroutine, Dict, Optional, Set
 
+from fastapi import HTTPException
+
 from backend.config import (
     DEFAULT_SAMPLE_RATE,
     HK_CENTER_LAT,
@@ -241,6 +243,15 @@ class HardwareManager:
         await self.notify()
         return self.snapshot()
 
+    async def resume_from_pause(self) -> Dict[str, Any]:
+        async with self._lock:
+            self.released_for_sdrpp = False
+            self.usb_conflict = None
+            self.last_error = None
+            self.refresh_probe()
+        await self.notify()
+        return self.snapshot()
+
     async def prepare_mode_transition(
         self,
         target_mode: str,
@@ -248,6 +259,11 @@ class HardwareManager:
         bias_t: Optional[bool] = None,
     ) -> None:
         """Stop active decoder, confirm USB readiness, and validate hardware limits."""
+        if self.released_for_sdrpp:
+            raise HTTPException(
+                status_code=409,
+                detail="SDR is paused — press Resume to start receiving.",
+            )
         await self.stop_all_decoders()
         self.refresh_probe()
         self.released_for_sdrpp = False
