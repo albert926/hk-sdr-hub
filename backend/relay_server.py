@@ -198,6 +198,19 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def set_cache_headers(request: Request, call_next: Any) -> Any:
+    response = await call_next(request)
+    if request.url.path.startswith("/assets/"):
+        response.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+    else:
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["CDN-Cache-Control"] = "no-store"
+        response.headers["Cloudflare-CDN-Cache-Control"] = "no-store"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
+
 @app.get("/api/status")
 async def get_status() -> Dict[str, Any]:
     return hub.status_snapshot()

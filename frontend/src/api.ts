@@ -25,7 +25,13 @@ export function getApiBaseUrl(): string {
 }
 
 async function requestJson<T>(url: string, options?: RequestInit): Promise<T> {
-  const res = await fetch(`${apiBaseUrl}${url}`, {
+  const isGet = !options?.method || options.method.toUpperCase() === 'GET';
+  const targetUrl =
+    isGet && url.startsWith('/api/')
+      ? `${url}${url.includes('?') ? '&' : '?'}_t=${Date.now()}`
+      : url;
+  const res = await fetch(`${apiBaseUrl}${targetUrl}`, {
+    cache: 'no-store',
     headers: { 'Content-Type': 'application/json' },
     ...options,
   });
