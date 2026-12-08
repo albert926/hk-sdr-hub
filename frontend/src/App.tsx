@@ -567,6 +567,9 @@ export const App: React.FC = () => {
               }
               setUserRole(role);
             }
+            if (role !== 'host') {
+              void playerRef.current?.ensureAudioReady();
+            }
             if (
               role !== 'host' &&
               (status?.mode === 'adsb' ||
@@ -575,9 +578,6 @@ export const App: React.FC = () => {
                 status?.mode === 'gps')
             ) {
               setViewMode(status.mode);
-              if (status.mode === 'radio') {
-                void playerRef.current?.ensureAudioReady();
-              }
             }
           }}
         />

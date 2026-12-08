@@ -1,6 +1,41 @@
 import { wsUrl } from './api';
 import { AudioMeta } from './types';
 
+function createSilentWavDataUri(): string {
+  const sampleRate = 8000;
+  const numSamples = 2000; // 0.25s mono 16-bit PCM silence
+  const dataSize = numSamples * 2;
+  const buffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(buffer);
+
+  const writeAscii = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
+    }
+  };
+
+  writeAscii(0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(8, 'WAVE');
+  writeAscii(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM fmt chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeAscii(36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
 /**
  * Low-latency Web Audio player consuming 48 kHz (standard) or 24 kHz (Eco mode)
  * mono int16 PCM binary frames over /ws/audio.
@@ -12,6 +47,8 @@ export class PcmStreamPlayer {
   private ctx: AudioContext | null = null;
   private gainNode: GainNode | null = null;
   private ws: WebSocket | null = null;
+  private silentAudioEl: HTMLAudioElement | null = null;
+  private silentWavUri: string | null = null;
   private nextPlayTime = 0;
   private muted = false;
   private volume = 0.85;
@@ -30,10 +67,45 @@ export class PcmStreamPlayer {
     this.onStateChange = onStateChange;
   }
 
+  private activateIosPlaybackSession(): void {
+    if ('audioSession' in navigator) {
+      try {
+        (navigator as unknown as { audioSession?: { type: string } }).audioSession!.type =
+          'playback';
+      } catch {
+        // ignore unsupported audioSession
+      }
+    }
+
+    if (!this.silentAudioEl) {
+      if (!this.silentWavUri) {
+        this.silentWavUri = createSilentWavDataUri();
+      }
+      const el = document.createElement('audio');
+      el.setAttribute('playsinline', 'true');
+      el.loop = true;
+      el.preload = 'auto';
+      el.muted = false;
+      el.volume = 1.0;
+      el.src = this.silentWavUri;
+      this.silentAudioEl = el;
+    }
+
+    if (!this.muted && this.silentAudioEl.paused) {
+      try {
+        void this.silentAudioEl.play().catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+  }
+
   /**
    * Call synchronously inside a user tap/click handler to unlock iOS/Safari AudioContext.
    */
   public async ensureAudioReady(): Promise<boolean> {
+    this.activateIosPlaybackSession();
+
     if (!this.ctx) {
       const AudioCtx =
         window.AudioContext ||
@@ -43,18 +115,14 @@ export class PcmStreamPlayer {
       this.gainNode = this.ctx.createGain();
       this.gainNode.gain.value = this.muted ? 0 : this.volume;
       this.gainNode.connect(this.ctx.destination);
+      this.ctx.onstatechange = () => {
+        const isConnected =
+          this.localMode || Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+        this.onStateChange?.(isConnected, !this.ctx || this.ctx.state !== 'running');
+      };
     }
 
-    if (this.ctx.state !== 'running') {
-      try {
-        await this.ctx.resume();
-      } catch {
-        this.onStateChange?.(Boolean(this.ws && this.ws.readyState === WebSocket.OPEN), true);
-        return false;
-      }
-    }
-
-    // Play a 1-sample silent buffer to guarantee iOS WebKit audio hardware unlock
+    // Play a 1-sample silent buffer synchronously inside user gesture before any await
     try {
       const silent = this.ctx.createBuffer(1, 1, this.ctx.sampleRate);
       const src = this.ctx.createBufferSource();
@@ -65,8 +133,22 @@ export class PcmStreamPlayer {
       // ignore
     }
 
+    const resumePromise = this.ctx.state !== 'running' ? this.ctx.resume() : null;
+    if (resumePromise) {
+      try {
+        await resumePromise;
+      } catch {
+        const isConnected =
+          this.localMode || Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
+        this.onStateChange?.(isConnected, true);
+        return false;
+      }
+    }
+
+    const isConnected =
+      this.localMode || Boolean(this.ws && this.ws.readyState === WebSocket.OPEN);
     const suspended = this.ctx.state !== 'running';
-    this.onStateChange?.(Boolean(this.ws && this.ws.readyState === WebSocket.OPEN), suspended);
+    this.onStateChange?.(isConnected, suspended);
     return !suspended;
   }
 
@@ -142,6 +224,8 @@ export class PcmStreamPlayer {
 
       if (ev.data instanceof ArrayBuffer) {
         this.schedulePcmChunk(ev.data);
+      } else if (ev.data instanceof Blob) {
+        void ev.data.arrayBuffer().then((ab) => this.schedulePcmChunk(ab));
       }
     };
 
@@ -162,14 +246,18 @@ export class PcmStreamPlayer {
   }
 
   private schedulePcmChunk(buffer: ArrayBuffer): void {
-    if (!this.ctx || !this.gainNode) return;
+    if (!this.ctx || !this.gainNode) {
+      this.onStateChange?.(true, true);
+      return;
+    }
     if (this.ctx.state !== 'running') {
       this.onStateChange?.(true, true);
       return;
     }
 
-    const i16 = new Int16Array(buffer);
-    if (i16.length === 0) return;
+    const sampleCount = Math.floor(buffer.byteLength / 2);
+    if (sampleCount === 0) return;
+    const i16 = new Int16Array(buffer, 0, sampleCount);
 
     const srcRate = Math.max(8000, this.inputSampleRate || 48000);
     const audioBuf = this.ctx.createBuffer(1, i16.length, srcRate);
@@ -179,14 +267,21 @@ export class PcmStreamPlayer {
     }
 
     const now = this.ctx.currentTime;
-    // Keep latency tight (~75-450ms): reset schedule if fallen behind or drifted too far ahead
-    if (this.nextPlayTime < now + 0.01 || this.nextPlayTime > now + 0.45) {
-      this.nextPlayTime = now + 0.075;
+    // Keep latency tight while tolerating mobile jitter: reset schedule if fallen behind or drifted too far ahead
+    if (this.nextPlayTime < now + 0.015 || this.nextPlayTime > now + 0.6) {
+      this.nextPlayTime = now + 0.12;
     }
 
     const src = this.ctx.createBufferSource();
     src.buffer = audioBuf;
     src.connect(this.gainNode);
+    src.onended = () => {
+      try {
+        src.disconnect();
+      } catch {
+        // ignore
+      }
+    };
     src.start(this.nextPlayTime);
     this.nextPlayTime += audioBuf.duration;
   }
@@ -201,6 +296,7 @@ export class PcmStreamPlayer {
       this.ws.close();
       this.ws = null;
     }
+    this.silentAudioEl?.pause();
     this.clearBuffer();
   }
 
@@ -213,6 +309,11 @@ export class PcmStreamPlayer {
 
   public setMuted(muted: boolean): void {
     this.muted = muted;
+    if (muted) {
+      this.silentAudioEl?.pause();
+    } else if (this.ctx) {
+      this.activateIosPlaybackSession();
+    }
     if (this.gainNode && this.ctx) {
       this.gainNode.gain.setTargetAtTime(this.muted ? 0 : this.volume, this.ctx.currentTime, 0.02);
     }
