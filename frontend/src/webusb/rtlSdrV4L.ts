@@ -198,8 +198,24 @@ export class RtlSdrV4LDevice {
   }
 
   private async demodReadReg(page: number, addr: number, len: 1 | 2): Promise<number> {
-    const d = await this.readArray(page, ((addr << 8) | 0x20) & 0xffff, len);
-    return len === 1 ? d[0] : ((d[1] << 8) | d[0]);
+    const wAddr = ((addr << 8) | 0x20) & 0xffff;
+    const res = await this.usbDevice.controlTransferIn(
+      {
+        requestType: 'vendor',
+        recipient: 'device',
+        request: 0,
+        value: wAddr,
+        index: page & 0xffff,
+      },
+      len
+    );
+    if (res.status !== 'ok' || !res.data) {
+      throw new Error(
+        `USB demodReadReg failed (${res.status}) page=${page} addr=0x${addr.toString(16)}`
+      );
+    }
+    const d = new Uint8Array(res.data.buffer, res.data.byteOffset, res.data.byteLength);
+    return len === 1 ? d[0] : (d[1] << 8) | d[0];
   }
 
   private async demodWriteReg(page: number, addr: number, val: number, len: 1 | 2): Promise<void> {
@@ -238,6 +254,14 @@ export class RtlSdrV4LDevice {
     await this.writeArray(IICB, addr, new Uint8Array([reg & 0xff]));
     const res = await this.readArray(IICB, addr, 1);
     return res[0];
+  }
+
+  private async safeI2cReadReg(addr: number, reg: number): Promise<number> {
+    try {
+      return await this.i2cReadReg(addr, reg);
+    } catch {
+      return -1;
+    }
   }
 
   private async gpioSetOutput(gpio: number): Promise<void> {
@@ -447,10 +471,11 @@ export class RtlSdrV4LDevice {
 
     let nSdm = 2;
     let sdm = 0;
-    while (vcoFra > 1) {
-      if (vcoFra > (2 * pllRefKhz) / nSdm) {
+    while (vcoFra > 1 && nSdm <= 0x8000) {
+      const step = Math.floor((2 * pllRefKhz) / nSdm);
+      if (vcoFra > step) {
         sdm = sdm + Math.floor(32768 / (nSdm / 2));
-        vcoFra = vcoFra - (2 * pllRefKhz) / nSdm;
+        vcoFra = vcoFra - step;
         if (nSdm >= 0x8000) break;
       }
       nSdm <<= 1;
@@ -612,12 +637,12 @@ export class RtlSdrV4LDevice {
     await this.initBaseband();
     await this.setI2cRepeater(true);
 
-    const r820tId = await this.i2cReadReg(R820T_I2C_ADDR, R82XX_CHECK_ADDR);
+    const r820tId = await this.safeI2cReadReg(R820T_I2C_ADDR, R82XX_CHECK_ADDR);
     if (r820tId === R82XX_CHECK_VAL) {
       this.tunerType = 'R820T';
       this.i2cAddr = R820T_I2C_ADDR;
     } else {
-      const r828dId = await this.i2cReadReg(R828D_I2C_ADDR, R82XX_CHECK_ADDR);
+      const r828dId = await this.safeI2cReadReg(R828D_I2C_ADDR, R82XX_CHECK_ADDR);
       if (r828dId === R82XX_CHECK_VAL) {
         this.tunerType = 'R828D';
         this.i2cAddr = R828D_I2C_ADDR;
