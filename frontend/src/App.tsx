@@ -543,7 +543,7 @@ export const App: React.FC = () => {
   ];
 
   return (
-    <div className="h-screen w-screen flex flex-col overflow-hidden bg-[#0f0f10] text-[#ededed]">
+    <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-[#0f0f10] text-[#ededed]">
       {userRole === null && (
         <RoleStarterModal
           status={status}
@@ -699,24 +699,47 @@ export const App: React.FC = () => {
       </main>
 
       {/* Mobile bottom mode switcher */}
-      {userRole !== 'host' && (
+      {userRole !== null && (
         <nav
           aria-label="Mobile receiver navigation"
-          className="md:hidden shrink-0 min-h-14 pb-[env(safe-area-inset-bottom)] hk-glass-bar border-t grid grid-cols-4"
+          className="md:hidden relative z-30 shrink-0 min-h-[58px] pt-1.5 pb-[max(env(safe-area-inset-bottom),6px)] px-2 hk-glass-bar border-t grid grid-cols-4 gap-1"
         >
           {mobileTabs.map(({ id, label, Icon }) => {
             const selected = viewMode === id;
+            const isHardwareRunning = status?.mode === id;
+            const isLoading = busyMode === id;
             return (
               <button
                 key={id}
                 type="button"
-                onClick={() => void handleSelectMode(id)}
-                className={`flex flex-col items-center justify-center gap-1 text-[11px] font-medium cursor-pointer ${
-                  selected ? 'text-[#38a3b8]' : 'text-[#85858b]'
-                }`}
+                disabled={busyMode !== null}
+                onClick={() => {
+                  if (userRole === 'host') {
+                    setUserRole('both');
+                  }
+                  void handleSelectMode(id);
+                }}
+                className={`relative rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer touch-manipulation transition-colors ${
+                  selected
+                    ? 'bg-[var(--hk-surface-raised)] border border-[var(--hk-border-strong)] text-[var(--hk-text)]'
+                    : 'border border-transparent text-[var(--hk-text-secondary)]'
+                } ${isLoading ? 'opacity-60' : ''}`}
               >
-                <Icon className="w-4 h-4 stroke-[1.5]" />
-                <span>{label}</span>
+                <span className="relative inline-flex items-center justify-center">
+                  <Icon
+                    className={`w-4 h-4 stroke-[1.6] ${
+                      isHardwareRunning
+                        ? 'text-[var(--hk-live)]'
+                        : selected
+                          ? 'text-[var(--hk-accent)]'
+                          : 'text-[var(--hk-text-muted)]'
+                    }`}
+                  />
+                  {isHardwareRunning && (
+                    <span className="absolute -top-0.5 -right-1.5 w-1.5 h-1.5 rounded-full bg-[var(--hk-live)]" />
+                  )}
+                </span>
+                <span>{isLoading ? 'Switching...' : label}</span>
               </button>
             );
           })}

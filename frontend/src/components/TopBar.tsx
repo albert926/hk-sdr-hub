@@ -139,7 +139,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   };
 
   return (
-    <header className="shrink-0 hk-glass-bar border-b z-30">
+    <header className="shrink-0 hk-glass-bar border-b z-30 pt-[env(safe-area-inset-top)]">
       <div className="h-14 px-3 md:px-5 flex items-center justify-between gap-3">
         {/* Left: Brand + Role switcher */}
         <div className="flex items-center gap-2.5 min-w-0">
