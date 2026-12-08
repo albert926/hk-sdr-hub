@@ -621,6 +621,33 @@
           "notes": "Hong Kong Observatory SSB weather (V4L auto upconverter, Direct Sampling OFF)"
         }
       }
+    },
+    "Motorola T460 (FRS/GMRS)": {
+      "showOnWaterfall": true,
+      "bookmarks": {
+        "T460 Ch 1 (462.5625 MHz)": { "frequency": 462562500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS/GMRS Channel 1" },
+        "T460 Ch 2 (462.5875 MHz)": { "frequency": 462587500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS/GMRS Channel 2" },
+        "T460 Ch 3 (462.6125 MHz)": { "frequency": 462612500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS/GMRS Channel 3" },
+        "T460 Ch 4 (462.6375 MHz)": { "frequency": 462637500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS/GMRS Channel 4" },
+        "T460 Ch 5 (462.6625 MHz)": { "frequency": 462662500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS/GMRS Channel 5" },
+        "T460 Ch 6 (462.6875 MHz)": { "frequency": 462687500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS/GMRS Channel 6" },
+        "T460 Ch 7 (462.7125 MHz)": { "frequency": 462712500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS/GMRS Channel 7" },
+        "T460 Ch 8 (467.5625 MHz)": { "frequency": 467562500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS Channel 8" },
+        "T460 Ch 9 (467.5875 MHz)": { "frequency": 467587500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS Channel 9" },
+        "T460 Ch 10 (467.6125 MHz)": { "frequency": 467612500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS Channel 10" },
+        "T460 Ch 11 (467.6375 MHz)": { "frequency": 467637500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS Channel 11" },
+        "T460 Ch 12 (467.6625 MHz)": { "frequency": 467662500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS Channel 12" },
+        "T460 Ch 13 (467.6875 MHz)": { "frequency": 467687500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS Channel 13" },
+        "T460 Ch 14 (467.7125 MHz)": { "frequency": 467712500, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "FRS Channel 14" },
+        "T460 Ch 15 (462.5500 MHz)": { "frequency": 462550000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 15" },
+        "T460 Ch 16 (462.5750 MHz)": { "frequency": 462575000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 16" },
+        "T460 Ch 17 (462.6000 MHz)": { "frequency": 462600000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 17" },
+        "T460 Ch 18 (462.6250 MHz)": { "frequency": 462625000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 18" },
+        "T460 Ch 19 (462.6500 MHz)": { "frequency": 462650000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 19" },
+        "T460 Ch 20 (462.6750 MHz)": { "frequency": 462675000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 20" },
+        "T460 Ch 21 (462.7000 MHz)": { "frequency": 462700000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 21" },
+        "T460 Ch 22 (462.7250 MHz)": { "frequency": 462725000, "bandwidth": 12500, "mode": "NFM", "band": "uhf", "notes": "GMRS/FRS Channel 22" }
+      }
     }
   }
 }

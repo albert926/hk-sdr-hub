@@ -23,7 +23,7 @@ from backend.radio_service import IqDspEngine, build_rtl_sdr_iq_args
 def test_presets_and_fm_networks_completeness() -> None:
     presets = load_presets()
     channels = presets["channels"]
-    assert len(channels) == 38
+    assert len(channels) == 60
 
     fm_nets = get_fm_networks_sorted(22.275, 114.162)  # Near Mt Gough / Central
     assert len(fm_nets) >= 14
