@@ -11,6 +11,8 @@ import {
   AdsbSnapshot,
   AircraftRecord,
   AisSnapshot,
+  FmNetwork,
+  FmTransmitter,
   GpsSatellite,
   GpsSnapshot,
   VesselRecord,
@@ -143,6 +145,8 @@ class RealBiquad {
 }
 
 class ComplexBiquad {
+  outR = 0;
+  outI = 0;
   private b0 = 1;
   private b1 = 0;
   private b2 = 0;
@@ -170,11 +174,12 @@ class ComplexBiquad {
   }
 
   reset(): void {
+    this.outR = this.outI = 0;
     this.xr1 = this.xr2 = this.yr1 = this.yr2 = 0;
     this.xi1 = this.xi2 = this.yi1 = this.yi2 = 0;
   }
 
-  processSample(re: number, im: number): [number, number] {
+  process(re: number, im: number): void {
     const yr =
       this.b0 * re + this.b1 * this.xr1 + this.b2 * this.xr2 - this.a1 * this.yr1 - this.a2 * this.yr2;
     this.xr2 = this.xr1;
@@ -189,7 +194,8 @@ class ComplexBiquad {
     this.yi2 = this.yi1;
     this.yi1 = yi;
 
-    return [yr, yi];
+    this.outR = yr;
+    this.outI = yi;
   }
 }
 
@@ -233,7 +239,6 @@ export class WebRadioDsp {
   private audioSpecIm: Float32Array;
   private audioSpecEdges: Float32Array;
 
-  private stage1Lp = new ComplexBiquad();
   private stage2Lp = new ComplexBiquad();
   private nbChanLp = new ComplexBiquad();
   private wfmAudioLp = new RealBiquad();
@@ -256,6 +261,7 @@ export class WebRadioDsp {
   private nb32Re: Float32Array;
   private nb32Im: Float32Array;
   private demod32: Float32Array;
+  private audioWork: Float32Array;
 
   constructor(
     centerHz: number,
@@ -294,7 +300,6 @@ export class WebRadioDsp {
       this.audioSpecEdges[i] = fMin * Math.pow(ratio, i / 24);
     }
 
-    this.stage1Lp.configureLowpass(110_000, 1_024_000);
     this.stage2Lp.configureLowpass(14_000, 256_000);
     this.wfmAudioLp.configureLowpass(ecoMode ? 11_000 : 16_000, 256_000);
     this.hp32k.configureHighpass(120, 32_000);
@@ -311,6 +316,7 @@ export class WebRadioDsp {
     this.nb32Re = new Float32Array(n32);
     this.nb32Im = new Float32Array(n32);
     this.demod32 = new Float32Array(n32);
+    this.audioWork = new Float32Array(Math.ceil((n256 * 3) / 16) + 16);
 
     this.rebuildChannelFilter();
   }
@@ -397,35 +403,33 @@ export class WebRadioDsp {
       };
     }
 
-    // 2. Decimate to 256 kHz base IQ
+    // 2. Decimate to 256 kHz base IQ (zero-allocation 4-sample sum for 1.024 MS/s -> 256 kS/s)
     const n256 = this.iqRate === 1_024_000 ? Math.floor(iqCount / 4) : iqCount;
+    if (this.base256Re.length < n256) {
+      this.base256Re = new Float32Array(n256);
+      this.base256Im = new Float32Array(n256);
+      this.demod256 = new Float32Array(n256);
+    }
+    const inv512 = 1.0 / 512.0;
+    const meanI4 = meanI;
+    const meanQ4 = meanQ;
     if (this.iqRate === 1_024_000) {
       for (let i = 0; i < n256; i++) {
-        const b = i * 4;
-        let outR = 0;
-        let outI = 0;
-        for (let k = 0; k < 4; k++) {
-          const idx = b + k;
-          const re = (raw[idx * 2] - 127.5) / 128.0 - meanI;
-          const im = (raw[idx * 2 + 1] - 127.5) / 128.0 - meanQ;
-          const [fr, fi] = this.stage1Lp.processSample(re, im);
-          if (k === 3) {
-            outR = fr;
-            outI = fi;
-          }
-        }
-        this.base256Re[i] = outR;
-        this.base256Im[i] = outI;
+        const p = i * 8;
+        const sumR = raw[p] + raw[p + 2] + raw[p + 4] + raw[p + 6] - 510.0;
+        const sumI = raw[p + 1] + raw[p + 3] + raw[p + 5] + raw[p + 7] - 510.0;
+        this.base256Re[i] = sumR * inv512 - meanI4;
+        this.base256Im[i] = sumI * inv512 - meanQ4;
       }
     } else {
       for (let i = 0; i < n256; i++) {
-        this.base256Re[i] = (raw[i * 2] - 127.5) / 128.0 - meanI;
-        this.base256Im[i] = (raw[i * 2 + 1] - 127.5) / 128.0 - meanQ;
+        this.base256Re[i] = (raw[i * 2] - 127.5) / 128.0 - meanI4;
+        this.base256Im[i] = (raw[i * 2 + 1] - 127.5) / 128.0 - meanQ4;
       }
     }
 
     // 3. Demodulate
-    let audio: Float32Array;
+    let outLen = 0;
     if (this.demodMode === 'WFM') {
       let pwrSum = 0;
       let prevR = this.prevWfmRe;
@@ -451,31 +455,40 @@ export class WebRadioDsp {
 
       // Resample 256k -> 48k (3/16) or 24k (3/32)
       const step = this.ecoMode ? 32 / 3 : 16 / 3;
-      const outLen = Math.floor(n256 / step);
-      audio = new Float32Array(outLen);
-      if (!mutedBySquelch) {
+      outLen = Math.floor(n256 / step);
+      if (this.audioWork.length < outLen) {
+        this.audioWork = new Float32Array(outLen);
+      }
+      if (mutedBySquelch) {
+        this.audioWork.fill(0, 0, outLen);
+      } else {
         for (let i = 0; i < outLen; i++) {
           const pos = i * step;
           const idx = Math.floor(pos);
           const frac = pos - idx;
           const s0 = this.demod256[idx];
           const s1 = idx + 1 < n256 ? this.demod256[idx + 1] : s0;
-          audio[i] = s0 + frac * (s1 - s0);
+          this.audioWork[i] = s0 + frac * (s1 - s0);
         }
       }
     } else {
       const n32 = Math.floor(n256 / 8);
+      if (this.nb32Re.length < n32) {
+        this.nb32Re = new Float32Array(n32);
+        this.nb32Im = new Float32Array(n32);
+        this.demod32 = new Float32Array(n32);
+      }
       let pwrSum = 0;
       for (let i = 0; i < n32; i++) {
         const b = i * 8;
         let outR = 0;
         let outI = 0;
         for (let k = 0; k < 8; k++) {
-          const [fr, fi] = this.stage2Lp.processSample(this.base256Re[b + k], this.base256Im[b + k]);
+          this.stage2Lp.process(this.base256Re[b + k], this.base256Im[b + k]);
           if (k === 7) {
-            const [cr, ci] = this.nbChanLp.processSample(fr, fi);
-            outR = cr;
-            outI = ci;
+            this.nbChanLp.process(this.stage2Lp.outR, this.stage2Lp.outI);
+            outR = this.nbChanLp.outR;
+            outI = this.nbChanLp.outI;
           }
         }
         this.nb32Re[i] = outR;
@@ -534,39 +547,43 @@ export class WebRadioDsp {
 
       const mutedBySquelch = this.squelchDb > -85.0 && chanDb < this.squelchDb;
       const step = this.ecoMode ? 4 / 3 : 2 / 3; // 32k -> 24k or 48k
-      const outLen = Math.floor(n32 / step);
-      audio = new Float32Array(outLen);
-      if (!mutedBySquelch) {
+      outLen = Math.floor(n32 / step);
+      if (this.audioWork.length < outLen) {
+        this.audioWork = new Float32Array(outLen);
+      }
+      if (mutedBySquelch) {
+        this.audioWork.fill(0, 0, outLen);
+      } else {
         for (let i = 0; i < outLen; i++) {
           const pos = i * step;
           const idx = Math.floor(pos);
           const frac = pos - idx;
           const s0 = this.demod32[idx];
           const s1 = idx + 1 < n32 ? this.demod32[idx + 1] : s0;
-          audio[i] = s0 + frac * (s1 - s0);
+          this.audioWork[i] = s0 + frac * (s1 - s0);
         }
       }
     }
 
     // Soft limiter + RMS + PCM16
-    const pcm = new Int16Array(audio.length);
+    const pcm = new Int16Array(outLen);
     let rmsSum = 0;
-    for (let i = 0; i < audio.length; i++) {
-      const s = Math.tanh(audio[i]);
-      audio[i] = s;
+    for (let i = 0; i < outLen; i++) {
+      const s = Math.tanh(this.audioWork[i]);
+      this.audioWork[i] = s;
       rmsSum += s * s;
       pcm[i] = Math.max(-32768, Math.min(32767, Math.round(s * 32767.0)));
     }
-    const rms = Math.sqrt(rmsSum / Math.max(1, audio.length) + 1e-12);
+    const rms = Math.sqrt(rmsSum / Math.max(1, outLen) + 1e-12);
     const rmsDb = Math.round(Math.max(-90, Math.min(0, 20 * Math.log10(rms + 1e-12))) * 10) / 10;
 
     // 24-bar audio spectrum
     const bars = new Array<number>(24).fill(0);
     const specN = 512;
-    if (audio.length >= specN) {
-      const start = audio.length - specN;
+    if (outLen >= specN) {
+      const start = outLen - specN;
       for (let i = 0; i < specN; i++) {
-        this.audioSpecRe[i] = audio[start + i] * this.audioSpecWin[i];
+        this.audioSpecRe[i] = this.audioWork[start + i] * this.audioSpecWin[i];
         this.audioSpecIm[i] = 0;
       }
       fft(this.audioSpecRe, this.audioSpecIm, false);
@@ -742,6 +759,8 @@ export class WebAdsbDecoder {
   private msgTimestamps: number[] = [];
   private aircraft = new Map<string, InternalAircraft>();
   private running = false;
+  private magBuf = new Uint16Array(0);
+  private frameBytes = new Uint8Array(14);
 
   setReferenceLocation(lat: number, lon: number): void {
     this.refLat = lat;
@@ -755,14 +774,17 @@ export class WebAdsbDecoder {
   processBuffer(raw: Uint8Array): void {
     const nSamples = raw.length >> 1;
     if (nSamples < 256) return;
-    const mag = new Uint16Array(nSamples);
+    if (this.magBuf.length < nSamples) {
+      this.magBuf = new Uint16Array(nSamples);
+    }
+    const mag = this.magBuf;
     for (let i = 0; i < nSamples; i++) {
       mag[i] = MAG_LUT[(raw[i * 2] << 8) | raw[i * 2 + 1]];
     }
 
     const nowMs = Date.now();
     const limit = nSamples - 242;
-    const bytes = new Uint8Array(14);
+    const bytes = this.frameBytes;
 
     for (let i = 0; i < limit; i++) {
       // Preamble at 2.0 MS/s: pulses at 0, 2, 7, 9; lows at 1, 3, 4, 5, 6, 8, 10..15
@@ -1134,8 +1156,10 @@ class HdlcPhaseTracker {
 
 class AisChannelDemod {
   private readonly channelName: 'A' | 'B';
-  private ncoPhase = 0;
-  private readonly ncoStep: number;
+  private ncoRe = 1;
+  private ncoIm = 0;
+  private readonly ncoStepRe: number;
+  private readonly ncoStepIm: number;
   private lp1 = new ComplexBiquad();
   private lp2 = new ComplexBiquad();
   private prevR = 1;
@@ -1146,7 +1170,9 @@ class AisChannelDemod {
 
   constructor(channelName: 'A' | 'B', offsetHz: number, iqRate = 960_000) {
     this.channelName = channelName;
-    this.ncoStep = (-2.0 * Math.PI * offsetHz) / iqRate;
+    const ncoStep = (-2.0 * Math.PI * offsetHz) / iqRate;
+    this.ncoStepRe = Math.cos(ncoStep);
+    this.ncoStepIm = Math.sin(ncoStep);
     this.lp1.configureLowpass(48_000, iqRate);
     this.lp2.configureLowpass(9_600, iqRate / 5);
     this.phases = [
@@ -1161,9 +1187,9 @@ class AisChannelDemod {
   processBlock(
     iqRe: Float32Array,
     iqIm: Float32Array,
+    n: number,
     onFrame: (channel: 'A' | 'B', bits: Uint8Array, bitCount: number, signalDb: number) => void
   ): void {
-    const n = iqRe.length;
     let pwrSum = 0;
     let pwrCount = 0;
     let dec5Count = 0;
@@ -1172,26 +1198,31 @@ class AisChannelDemod {
     let dec4Count = 0;
     let d4R = 0;
     let d4I = 0;
+    let c = this.ncoRe;
+    let s = this.ncoIm;
+    const sr = this.ncoStepRe;
+    const si = this.ncoStepIm;
 
     for (let i = 0; i < n; i++) {
-      const c = Math.cos(this.ncoPhase);
-      const s = Math.sin(this.ncoPhase);
-      this.ncoPhase += this.ncoStep;
+      const nextC = c * sr - s * si;
+      const nextS = c * si + s * sr;
+      c = nextC;
+      s = nextS;
       const mxR = iqRe[i] * c - iqIm[i] * s;
       const mxI = iqRe[i] * s + iqIm[i] * c;
 
-      const [f1r, f1i] = this.lp1.processSample(mxR, mxI);
-      d5R += f1r;
-      d5I += f1i;
+      this.lp1.process(mxR, mxI);
+      d5R += this.lp1.outR;
+      d5I += this.lp1.outI;
       dec5Count++;
       if (dec5Count < 5) continue;
       dec5Count = 0;
 
-      const [f2r, f2i] = this.lp2.processSample(d5R * 0.2, d5I * 0.2);
+      this.lp2.process(d5R * 0.2, d5I * 0.2);
       d5R = 0;
       d5I = 0;
-      d4R += f2r;
-      d4I += f2i;
+      d4R += this.lp2.outR;
+      d4I += this.lp2.outI;
       dec4Count++;
       if (dec4Count < 4) continue;
       dec4Count = 0;
@@ -1231,7 +1262,9 @@ class AisChannelDemod {
         onFrame(this.channelName, bits, bitCount, sigDb);
       });
     }
-    this.ncoPhase = this.ncoPhase % (2.0 * Math.PI);
+    const mag = Math.hypot(c, s) || 1;
+    this.ncoRe = c / mag;
+    this.ncoIm = s / mag;
   }
 }
 
@@ -1243,6 +1276,8 @@ export class WebAisDecoder {
   private vessels = new Map<string, VesselRecord & { lastSeenMs: number }>();
   private msgCount = 0;
   private running = false;
+  private iqReBuf = new Float32Array(0);
+  private iqImBuf = new Float32Array(0);
 
   setReferenceLocation(lat: number, lon: number): void {
     this.refLat = lat;
@@ -1256,8 +1291,12 @@ export class WebAisDecoder {
   processBuffer(raw: Uint8Array): void {
     const n = raw.length >> 1;
     if (n < 64) return;
-    const re = new Float32Array(n);
-    const im = new Float32Array(n);
+    if (this.iqReBuf.length < n) {
+      this.iqReBuf = new Float32Array(n);
+      this.iqImBuf = new Float32Array(n);
+    }
+    const re = this.iqReBuf;
+    const im = this.iqImBuf;
     for (let i = 0; i < n; i++) {
       re[i] = (raw[i * 2] - 127.5) / 128.0;
       im[i] = (raw[i * 2 + 1] - 127.5) / 128.0;
@@ -1265,8 +1304,8 @@ export class WebAisDecoder {
     const handle = (ch: 'A' | 'B', bits: Uint8Array, bitCount: number, signalDb: number) => {
       this.ingestBits(ch, bits, bitCount, signalDb);
     };
-    this.chA.processBlock(re, im, handle);
-    this.chB.processBlock(re, im, handle);
+    this.chA.processBlock(re, im, n, handle);
+    this.chB.processBlock(re, im, n, handle);
   }
 
   private ingestBits(channel: 'A' | 'B', bits: Uint8Array, bitCount: number, signalDb: number): void {
@@ -1737,4 +1776,71 @@ export function measureFmHopPower(
       }
     }
   }
+}
+
+// =============================================================================
+// Local FM Network Ranking (matches backend/config.py get_fm_networks_sorted)
+// =============================================================================
+
+function haversineKm(lat1: number, lon1: number, lat2: number, lon2: number): number {
+  const rKm = 6371.0;
+  const toRad = Math.PI / 180;
+  const p1 = lat1 * toRad;
+  const p2 = lat2 * toRad;
+  const dp = (lat2 - lat1) * toRad;
+  const dl = (lon2 - lon1) * toRad;
+  const a = Math.sin(dp / 2) ** 2 + Math.cos(p1) * Math.cos(p2) * Math.sin(dl / 2) ** 2;
+  return 2.0 * rKm * Math.atan2(Math.sqrt(a), Math.sqrt(Math.max(0.0, 1.0 - a)));
+}
+
+export function rankFmNetworksLocal(
+  networks: FmNetwork[],
+  userLat: number,
+  userLon: number,
+  measuredDb: Record<number, number> = {}
+): FmNetwork[] {
+  const enriched = networks.map((net) => {
+    const txWithRank = net.transmitters.map((tx) => {
+      const distKm = Math.round(haversineKm(userLat, userLon, tx.lat, tx.lon) * 10) / 10;
+      const erpKw = Math.max(0.05, tx.erp_kw || 3.0);
+      const rawScore = 10.0 * Math.log10(erpKw * 1000.0) - 20.0 * Math.log10(Math.max(0.8, distKm));
+      const estPct = Math.max(5, Math.min(100, Math.round((rawScore + 5.0) * 2.1)));
+      const meas = measuredDb[tx.frequency_hz] ?? null;
+      let measPct: number | null = null;
+      let rankScore: number;
+      let bars: number;
+      if (meas !== null) {
+        measPct = Math.max(0, Math.min(100, Math.round(((meas + 65.0) / 60.0) * 100.0)));
+        rankScore = meas;
+        bars = Math.max(1, Math.min(5, 1 + Math.floor(measPct / 22)));
+      } else {
+        rankScore = estPct;
+        bars = Math.max(1, Math.min(5, 1 + Math.floor(estPct / 22)));
+      }
+      const nextTx: FmTransmitter = {
+        ...tx,
+        distance_km: distKm,
+        est_strength_pct: estPct,
+        measured_dbfs: meas !== null ? Math.round(meas * 10) / 10 : null,
+        measured_pct: measPct,
+        signal_bars: bars,
+      };
+      return { tx: nextTx, rank: rankScore };
+    });
+
+    txWithRank.sort((a, b) => b.rank - a.rank || a.tx.distance_km - b.tx.distance_km);
+    const sortedTx = txWithRank.map((item) => item.tx);
+    const best = sortedTx[0] ?? null;
+    const bestRank = txWithRank[0]?.rank ?? -999;
+
+    const nextNet: FmNetwork = {
+      ...net,
+      best_tx: best,
+      transmitters: sortedTx,
+    };
+    return { net: nextNet, rank: bestRank };
+  });
+
+  enriched.sort((a, b) => b.rank - a.rank);
+  return enriched.map((item) => item.net);
 }

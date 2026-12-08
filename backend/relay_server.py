@@ -141,6 +141,28 @@ class RelayHub:
     def broadcast_status(self) -> None:
         self._enqueue(self.status_queues, self.status_snapshot())
 
+    async def send_subscribers(self) -> None:
+        if self.host_ws is None:
+            return
+        try:
+            await self.host_ws.send_text(
+                json.dumps(
+                    {
+                        "type": "subscribers",
+                        "data": {
+                            "clients": len(self.status_queues),
+                            "adsb": len(self.adsb_queues),
+                            "ais": len(self.ais_queues),
+                            "waterfall": len(self.waterfall_queues),
+                            "gps": len(self.gps_queues),
+                            "audio": len(self.audio_queues),
+                        },
+                    }
+                )
+            )
+        except Exception:
+            pass
+
     async def send_command(self, method: str, path: str, body: Any = None, timeout: float = 20.0) -> Tuple[int, Any]:
         if self.host_ws is None:
             raise HTTPException(
@@ -381,6 +403,7 @@ async def ws_host(websocket: WebSocket) -> None:
     hub.host_name = websocket.query_params.get("name") or "V4L Hoster"
     hub.host_connected_at = time.time()
     hub.broadcast_status()
+    await hub.send_subscribers()
 
     try:
         while True:
@@ -450,6 +473,7 @@ async def ws_status(websocket: WebSocket) -> None:
     try:
         await websocket.send_text(json.dumps(hub.status_snapshot()))
         hub.broadcast_status()
+        await hub.send_subscribers()
         while True:
             snap = await q.get()
             await websocket.send_text(json.dumps(snap))
@@ -458,6 +482,7 @@ async def ws_status(websocket: WebSocket) -> None:
     finally:
         hub.status_queues.discard(q)
         hub.broadcast_status()
+        await hub.send_subscribers()
 
 
 @app.websocket("/ws/adsb")
@@ -467,6 +492,7 @@ async def ws_adsb(websocket: WebSocket) -> None:
     hub.adsb_queues.add(q)
     try:
         await websocket.send_text(json.dumps(hub.latest_adsb))
+        await hub.send_subscribers()
         while True:
             snap = await q.get()
             await websocket.send_text(json.dumps(snap))
@@ -474,6 +500,7 @@ async def ws_adsb(websocket: WebSocket) -> None:
         pass
     finally:
         hub.adsb_queues.discard(q)
+        await hub.send_subscribers()
 
 
 @app.websocket("/ws/ais")
@@ -483,6 +510,7 @@ async def ws_ais(websocket: WebSocket) -> None:
     hub.ais_queues.add(q)
     try:
         await websocket.send_text(json.dumps(hub.latest_ais))
+        await hub.send_subscribers()
         while True:
             snap = await q.get()
             await websocket.send_text(json.dumps(snap))
@@ -490,6 +518,7 @@ async def ws_ais(websocket: WebSocket) -> None:
         pass
     finally:
         hub.ais_queues.discard(q)
+        await hub.send_subscribers()
 
 
 @app.websocket("/ws/waterfall")
@@ -498,6 +527,7 @@ async def ws_waterfall(websocket: WebSocket) -> None:
     q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=6)
     hub.waterfall_queues.add(q)
     try:
+        await hub.send_subscribers()
         while True:
             frame = await q.get()
             await websocket.send_text(json.dumps(frame))
@@ -505,6 +535,7 @@ async def ws_waterfall(websocket: WebSocket) -> None:
         pass
     finally:
         hub.waterfall_queues.discard(q)
+        await hub.send_subscribers()
 
 
 @app.websocket("/ws/gps")
@@ -514,6 +545,7 @@ async def ws_gps(websocket: WebSocket) -> None:
     hub.gps_queues.add(q)
     try:
         await websocket.send_text(json.dumps(hub.latest_gps))
+        await hub.send_subscribers()
         while True:
             snap = await q.get()
             await websocket.send_text(json.dumps(snap))
@@ -521,6 +553,7 @@ async def ws_gps(websocket: WebSocket) -> None:
         pass
     finally:
         hub.gps_queues.discard(q)
+        await hub.send_subscribers()
 
 
 @app.websocket("/ws/audio")
@@ -529,6 +562,7 @@ async def ws_audio(websocket: WebSocket) -> None:
     q: asyncio.Queue[Tuple[str, Any]] = asyncio.Queue(maxsize=32)
     hub.audio_queues.add(q)
     try:
+        await hub.send_subscribers()
         while True:
             kind, payload = await q.get()
             if kind == "bytes":
@@ -539,6 +573,7 @@ async def ws_audio(websocket: WebSocket) -> None:
         pass
     finally:
         hub.audio_queues.discard(q)
+        await hub.send_subscribers()
 
 
 if FRONTEND_DIST.exists():

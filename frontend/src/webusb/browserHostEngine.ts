@@ -1,20 +1,23 @@
 /**
  * In-Browser Hoster Relay Controller:
- * Connects a local RTL-SDR Blog V4L via WebUSB directly to the Relay Hub (/ws/host)
- * so the user can host from Chrome/Edge/Brave without running ./start.sh.
- * Closing or leaving the tab immediately closes /ws/host and releases the USB dongle.
+ * - Connects a local RTL-SDR Blog V4L via WebUSB directly to the Relay Hub (/ws/host)
+ * - Runs all DSP off the UI thread in a dedicated Web Worker with zero-copy ArrayBuffer transfers
+ * - Pipelines 3 concurrent WebUSB transferIn reads so the dongle FIFO never overflows
+ * - Uses a 0 ms in-memory fast-path when hosting in Host + Client mode, and only uploads
+ *   audio/waterfall/ADS-B/AIS frames to server0 when remote Clients are subscribed.
  */
 
-import { AdsbSnapshot, AisSnapshot, AppMode, GpsSnapshot } from '../types';
 import {
-  GPS_L1_HZ,
-  GPS_SAMPLE_RATE,
-  WebAdsbDecoder,
-  WebAisDecoder,
-  WebRadioDsp,
-  acquireGpsL1Snapshot,
-  measureFmHopPower,
-} from './dsp';
+  AdsbSnapshot,
+  AisSnapshot,
+  AntennaCoachProfile,
+  AppMode,
+  AudioMeta,
+  GpsSnapshot,
+  HardwareStatus,
+  WaterfallFrame,
+} from '../types';
+import { GPS_L1_HZ, GPS_SAMPLE_RATE } from './dsp';
 import { RtlSdrV4LDevice, requestV4LDevice } from './rtlSdrV4L';
 import { USBConnectionEvent, USBDevice } from './webusbTypes';
 
@@ -25,6 +28,24 @@ export interface BrowserHostUiState {
   error: string | null;
 }
 
+export interface LocalHostCallbacks {
+  onStatus?: (snap: HardwareStatus) => void;
+  onAdsb?: (snap: AdsbSnapshot) => void;
+  onAis?: (snap: AisSnapshot) => void;
+  onWaterfall?: (frame: WaterfallFrame) => void;
+  onGps?: (snap: GpsSnapshot) => void;
+  onAudio?: (pcmBuffer: ArrayBuffer, sampleRate: number, meta?: AudioMeta) => void;
+}
+
+interface SubscriberCounts {
+  clients: number;
+  adsb: number;
+  ais: number;
+  waterfall: number;
+  gps: number;
+  audio: number;
+}
+
 const DEFAULT_GAIN_BY_MODE: Record<string, number> = {
   adsb: 38.6,
   ais: 36.4,
@@ -33,6 +54,23 @@ const DEFAULT_GAIN_BY_MODE: Record<string, number> = {
   airband: 32.8,
   marine: 36.4,
   hf: 32.8,
+};
+
+const FALLBACK_COACH: AntennaCoachProfile = {
+  id: 'fm',
+  label: 'FM Broadcast (88-108 MHz)',
+  freq_range_mhz: '88-108 MHz',
+  leg_cm_min: 75,
+  leg_cm_max: 80,
+  leg_cm_target: 78,
+  leg_in: '~30 in',
+  orientation: 'Horizontal',
+  gain_min_db: 15,
+  gain_max_db: 20,
+  gain_default_db: 18,
+  leg_ratio: 0.78,
+  note: '50 us de-emphasis applied for Hong Kong FM broadcast.',
+  direct_sampling: false,
 };
 
 function detectBrowserHostLabel(): string {
@@ -67,6 +105,21 @@ function defaultGainForRadio(freqHz: number): number {
   return DEFAULT_GAIN_BY_MODE.airband;
 }
 
+function resolveBandId(appMode: AppMode, freqHz: number | null): string {
+  if (appMode === 'adsb') return 'adsb';
+  if (appMode === 'ais') return 'marine';
+  if (appMode === 'gps') return 'gps';
+  if (freqHz !== null) {
+    if (freqHz < 30_000_000) return 'hf';
+    if (freqHz >= 87_000_000 && freqHz <= 108_500_000) return 'fm';
+    if (freqHz > 108_500_000 && freqHz <= 144_000_000) return 'airband';
+    if (freqHz > 144_000_000 && freqHz <= 200_000_000) return 'marine';
+    if (freqHz >= 1_570_000_000 && freqHz <= 1_580_000_000) return 'gps';
+    if (freqHz >= 900_000_000) return 'adsb';
+  }
+  return 'airband';
+}
+
 export class BrowserHostEngine {
   private onStateChange: (state: BrowserHostUiState) => void;
   private uiState: BrowserHostUiState = {
@@ -76,21 +129,61 @@ export class BrowserHostEngine {
     error: null,
   };
 
+  private localCallbacks: LocalHostCallbacks = {};
+  private localClientActive = false;
+  private antennaProfiles: Record<string, AntennaCoachProfile> = {};
+  private subscribers: SubscriberCounts = {
+    clients: 0,
+    adsb: 0,
+    ais: 0,
+    waterfall: 0,
+    gps: 0,
+    audio: 0,
+  };
+
   private rawUsbDevice: USBDevice | null = null;
   private sdr: RtlSdrV4LDevice | null = null;
   private ws: WebSocket | null = null;
+  private hostName = 'Browser-WebUSB-V4L';
   private pingTimer: number | null = null;
   private intentionalClose = false;
   private relayBaseUrl = '';
   private presetFmFreqsHz: number[] = [];
 
+  private worker: Worker | null = null;
+  private streamGen = 0;
+  private pendingWorkerBlocks = 0;
+  private workerTaskSeq = 0;
+  private pendingGps = new Map<
+    number,
+    { resolve: (snap: GpsSnapshot) => void; reject: (err: Error) => void }
+  >();
+  private pendingFmHop = new Map<number, (measured: Record<number, number>) => void>();
+
   private streamStopFlag = false;
   private streamPromise: Promise<void> | null = null;
   private cmdChain: Promise<void> = Promise.resolve();
+  private lastAudioMetaMs = 0;
+  private lastRemoteAudioMetaMs = 0;
 
-  private radioDsp: WebRadioDsp | null = null;
-  private adsbDecoder = new WebAdsbDecoder();
-  private aisDecoder = new WebAisDecoder();
+  private latestAdsb: AdsbSnapshot = {
+    running: false,
+    now: 0,
+    messages: 0,
+    msg_rate: 0,
+    aircraft_count: 0,
+    with_pos_count: 0,
+    aircraft: [],
+  };
+  private latestAis: AisSnapshot = {
+    running: false,
+    now: 0,
+    messages: 0,
+    vessel_count: 0,
+    with_pos_count: 0,
+    channels: ['161.975 MHz (87B/A)', '162.025 MHz (88B/B)'],
+    vessels: [],
+  };
   private latestGps: GpsSnapshot = {
     running: false,
     scanning: false,
@@ -121,7 +214,7 @@ export class BrowserHostEngine {
   private locationSource = 'default_hk';
   private dongleConnected = false;
   private dongleName = 'Checking...';
-  private usbConflict: 'sdrpp_busy' | 'usb_busy' | 'device_missing' | 'decoder_error' | null = null;
+  private usbConflict: HardwareStatus['usb_conflict'] = null;
   private lastError: string | null = null;
   private releasedForSdrpp = false;
 
@@ -136,12 +229,46 @@ export class BrowserHostEngine {
     return this.uiState;
   }
 
+  setLocalCallbacks(cbs: LocalHostCallbacks): void {
+    this.localCallbacks = cbs;
+  }
+
+  setLocalClientActive(active: boolean): void {
+    this.localClientActive = active;
+    if (active && this.uiState.status === 'hosting') {
+      this.localCallbacks.onStatus?.(this.statusSnapshot());
+      if (this.mode === 'adsb') this.localCallbacks.onAdsb?.(this.latestAdsb);
+      else if (this.mode === 'ais') this.localCallbacks.onAis?.(this.latestAis);
+      else if (this.mode === 'gps') this.localCallbacks.onGps?.(this.latestGps);
+    }
+  }
+
+  setAntennaProfiles(profiles: Record<string, AntennaCoachProfile>): void {
+    this.antennaProfiles = profiles;
+  }
+
   private updateUi(partial: Partial<BrowserHostUiState>): void {
     this.uiState = { ...this.uiState, ...partial };
     this.onStateChange(this.uiState);
   }
 
-  private statusSnapshot(): Record<string, unknown> {
+  private buildAntennaCoach(): AntennaCoachProfile {
+    let coachFreq = this.activeFreqHz;
+    if (this.mode === 'adsb') coachFreq = 1_090_000_000;
+    else if (this.mode === 'ais') coachFreq = 162_000_000;
+    else if (this.mode === 'gps') coachFreq = GPS_L1_HZ;
+    const band = resolveBandId(this.mode, coachFreq);
+    const base = this.antennaProfiles[band] || this.antennaProfiles.airband || FALLBACK_COACH;
+    return {
+      ...base,
+      active_mode: this.mode,
+      tuned_freq_hz: coachFreq,
+      upconverter_active: Boolean(coachFreq !== null && coachFreq < 28_800_000),
+      direct_sampling: false,
+    };
+  }
+
+  public statusSnapshot(): HardwareStatus {
     return {
       mode: this.mode,
       gain_db: Math.round(this.gainDb * 10) / 10,
@@ -167,6 +294,11 @@ export class BrowserHostEngine {
       released_for_sdrpp: this.releasedForSdrpp,
       driver_v4l_verified: true,
       platform: 'webusb',
+      relay_mode: true,
+      host_online: this.uiState.status === 'hosting',
+      host_name: this.hostName,
+      connected_clients: this.subscribers.clients + (this.localClientActive ? 1 : 0),
+      antenna_coach: this.buildAntennaCoach(),
     };
   }
 
@@ -180,12 +312,12 @@ export class BrowserHostEngine {
     }
   }
 
-  private sendAudioPcm(pcmBytes: Uint8Array): void {
-    if (this.ws && this.ws.readyState === WebSocket.OPEN && pcmBytes.length > 0) {
+  private sendAudioPcm(pcmBuffer: ArrayBuffer): void {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && pcmBuffer.byteLength > 0) {
       try {
-        const frame = new Uint8Array(pcmBytes.length + 1);
+        const frame = new Uint8Array(pcmBuffer.byteLength + 1);
         frame[0] = 1;
-        frame.set(pcmBytes, 1);
+        frame.set(new Uint8Array(pcmBuffer), 1);
         this.ws.send(frame);
       } catch {
         // ignore
@@ -194,7 +326,146 @@ export class BrowserHostEngine {
   }
 
   private broadcastStatus(): void {
-    this.sendJson('status', this.statusSnapshot());
+    const snap = this.statusSnapshot();
+    if (this.localClientActive) {
+      this.localCallbacks.onStatus?.(snap);
+    }
+    this.sendJson('status', snap);
+  }
+
+  private ensureWorker(): Worker {
+    if (this.worker) return this.worker;
+    const w = new Worker(new URL('./dspWorker.ts', import.meta.url), { type: 'module' });
+    w.onmessage = (ev: MessageEvent<Record<string, unknown>>) => {
+      const msg = ev.data;
+      switch (msg.type) {
+        case 'iq_done': {
+          if (this.pendingWorkerBlocks > 0) this.pendingWorkerBlocks--;
+          return;
+        }
+        case 'radio_out': {
+          if (this.pendingWorkerBlocks > 0) this.pendingWorkerBlocks--;
+          if (msg.gen !== this.streamGen || this.mode !== 'radio') return;
+          const pcmBuffer = msg.pcmBuffer as ArrayBuffer;
+          const sampleRate = Number(msg.sampleRate || 48000);
+          const wf = msg.waterfall as WaterfallFrame | null;
+          const now = performance.now();
+
+          let meta: AudioMeta | undefined;
+          if (now - this.lastAudioMetaMs >= 80) {
+            this.lastAudioMetaMs = now;
+            meta = {
+              type: 'audio_meta',
+              rms_db: Number(msg.rmsDb ?? -90),
+              spectrum: (msg.spectrum as number[]) || [],
+              sample_rate: sampleRate,
+            };
+          }
+
+          // Upload to remote subscribers FIRST (copies into WS frame) before handing off locally
+          if (this.subscribers.audio > 0) {
+            if (pcmBuffer.byteLength > 0) {
+              this.sendAudioPcm(pcmBuffer);
+            }
+            if (now - this.lastRemoteAudioMetaMs >= 80) {
+              this.lastRemoteAudioMetaMs = now;
+              this.sendJson(
+                'audio_meta',
+                meta || {
+                  type: 'audio_meta',
+                  rms_db: Number(msg.rmsDb ?? -90),
+                  spectrum: (msg.spectrum as number[]) || [],
+                  sample_rate: sampleRate,
+                }
+              );
+            }
+          }
+          if (wf && this.subscribers.waterfall > 0) {
+            this.sendJson('waterfall', wf);
+          }
+
+          // Local fast-path: 0 ms direct playback & waterfall render
+          if (this.localClientActive) {
+            if (pcmBuffer.byteLength > 0) {
+              this.localCallbacks.onAudio?.(pcmBuffer, sampleRate, meta);
+            } else if (meta) {
+              this.localCallbacks.onAudio?.(new ArrayBuffer(0), sampleRate, meta);
+            }
+            if (wf) {
+              this.localCallbacks.onWaterfall?.(wf);
+            }
+          }
+          return;
+        }
+        case 'adsb': {
+          if (typeof msg.gen === 'number') {
+            if (this.pendingWorkerBlocks > 0) this.pendingWorkerBlocks--;
+            if (msg.gen !== this.streamGen || this.mode !== 'adsb') return;
+          }
+          const snap = msg.snapshot as AdsbSnapshot;
+          this.latestAdsb = snap;
+          if (this.localClientActive) {
+            this.localCallbacks.onAdsb?.(snap);
+          }
+          if (this.subscribers.adsb > 0 || this.subscribers.clients > 0) {
+            this.sendJson('adsb', snap);
+          }
+          return;
+        }
+        case 'ais': {
+          if (typeof msg.gen === 'number') {
+            if (this.pendingWorkerBlocks > 0) this.pendingWorkerBlocks--;
+            if (msg.gen !== this.streamGen || this.mode !== 'ais') return;
+          }
+          const snap = msg.snapshot as AisSnapshot;
+          this.latestAis = snap;
+          if (this.localClientActive) {
+            this.localCallbacks.onAis?.(snap);
+          }
+          if (this.subscribers.ais > 0 || this.subscribers.clients > 0) {
+            this.sendJson('ais', snap);
+          }
+          return;
+        }
+        case 'gps_res': {
+          const id = Number(msg.id);
+          const pending = this.pendingGps.get(id);
+          if (pending) {
+            this.pendingGps.delete(id);
+            if (msg.error) {
+              pending.reject(new Error(String(msg.error)));
+            } else {
+              pending.resolve(msg.snapshot as GpsSnapshot);
+            }
+          }
+          return;
+        }
+        case 'fm_hop_res': {
+          const id = Number(msg.id);
+          const resolve = this.pendingFmHop.get(id);
+          if (resolve) {
+            this.pendingFmHop.delete(id);
+            resolve((msg.measured as Record<number, number>) || {});
+          }
+          return;
+        }
+      }
+    };
+    this.worker = w;
+    return w;
+  }
+
+  private terminateWorker(): void {
+    for (const p of this.pendingGps.values()) {
+      p.reject(new Error('DSP worker stopped'));
+    }
+    this.pendingGps.clear();
+    this.pendingFmHop.clear();
+    this.pendingWorkerBlocks = 0;
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = null;
+    }
   }
 
   async connectAndStart(relayBaseUrl: string, presetsFreqsHz: number[] = []): Promise<void> {
@@ -233,7 +504,10 @@ export class BrowserHostEngine {
       const rawMsg = err instanceof Error ? err.message : String(err);
       const lower = rawMsg.toLowerCase();
       const friendly =
-        lower.includes('claim') || lower.includes('busy') || lower.includes('access') || lower.includes('networkerror')
+        lower.includes('claim') ||
+        lower.includes('busy') ||
+        lower.includes('access') ||
+        lower.includes('networkerror')
           ? 'USB interface is busy — close SDR++ or any local ./start.sh instance and retry.'
           : rawMsg;
       this.updateUi({ status: 'error', error: friendly });
@@ -248,9 +522,10 @@ export class BrowserHostEngine {
     this.releasedForSdrpp = false;
     this.mode = 'idle';
     this.biasT = false;
+    this.hostName = detectBrowserHostLabel();
+    this.ensureWorker();
 
-    const hostName = detectBrowserHostLabel();
-    const targetWsUrl = buildHostWsUrl(relayBaseUrl, hostName);
+    const targetWsUrl = buildHostWsUrl(relayBaseUrl, this.hostName);
 
     try {
       await new Promise<void>((resolve, reject) => {
@@ -260,10 +535,16 @@ export class BrowserHostEngine {
 
         ws.onopen = () => {
           settled = true;
-          this.sendJson('hello', { host_name: hostName });
+          this.updateUi({
+            status: 'hosting',
+            deviceName: dev.dongleName,
+            relayUrl: relayBaseUrl || window.location.origin,
+            error: null,
+          });
+          this.sendJson('hello', { host_name: this.hostName });
           this.broadcastStatus();
-          this.sendJson('adsb', this.adsbDecoder.snapshot());
-          this.sendJson('ais', this.aisDecoder.snapshot());
+          this.sendJson('adsb', this.latestAdsb);
+          this.sendJson('ais', this.latestAis);
           this.sendJson('gps', this.latestGps);
 
           this.pingTimer = window.setInterval(() => {
@@ -276,12 +557,6 @@ export class BrowserHostEngine {
             }
           }, 10_000);
 
-          this.updateUi({
-            status: 'hosting',
-            deviceName: dev.dongleName,
-            relayUrl: relayBaseUrl || window.location.origin,
-            error: null,
-          });
           resolve();
         };
 
@@ -291,6 +566,21 @@ export class BrowserHostEngine {
           try {
             msg = JSON.parse(ev.data) as Record<string, unknown>;
           } catch {
+            return;
+          }
+          if (msg.type === 'subscribers' && msg.data && typeof msg.data === 'object') {
+            const d = msg.data as Record<string, unknown>;
+            this.subscribers = {
+              clients: Number(d.clients ?? 0),
+              adsb: Number(d.adsb ?? 0),
+              ais: Number(d.ais ?? 0),
+              waterfall: Number(d.waterfall ?? 0),
+              gps: Number(d.gps ?? 0),
+              audio: Number(d.audio ?? 0),
+            };
+            if (this.localClientActive) {
+              this.localCallbacks.onStatus?.(this.statusSnapshot());
+            }
             return;
           }
           if (msg.type === 'cmd') {
@@ -318,6 +608,7 @@ export class BrowserHostEngine {
         };
       });
     } catch (err) {
+      this.terminateWorker();
       await dev.close();
       this.sdr = null;
       this.dongleConnected = false;
@@ -349,7 +640,6 @@ export class BrowserHostEngine {
     }
 
     this.pageUnloadListener = () => {
-      // Synchronous teardown so closing the tab immediately disconnects /ws/host
       this.intentionalClose = true;
       this.streamStopFlag = true;
       if (this.pingTimer !== null) {
@@ -364,6 +654,7 @@ export class BrowserHostEngine {
         }
         this.ws = null;
       }
+      this.terminateWorker();
       if (this.sdr) {
         void this.sdr.close();
       }
@@ -392,6 +683,7 @@ export class BrowserHostEngine {
       this.pingTimer = null;
     }
     await this.stopStreamLoop();
+    this.terminateWorker();
     if (this.sdr) {
       await this.sdr.close();
       this.sdr = null;
@@ -431,6 +723,7 @@ export class BrowserHostEngine {
   }
 
   private async stopStreamLoop(): Promise<void> {
+    this.streamGen++;
     this.streamStopFlag = true;
     if (this.streamPromise) {
       try {
@@ -440,8 +733,8 @@ export class BrowserHostEngine {
       }
       this.streamPromise = null;
     }
-    this.adsbDecoder.setRunning(false);
-    this.aisDecoder.setRunning(false);
+    this.pendingWorkerBlocks = 0;
+    this.worker?.postMessage({ type: 'set_mode', gen: this.streamGen, mode: 'idle' });
   }
 
   private async prepareModeTransition(
@@ -470,14 +763,12 @@ export class BrowserHostEngine {
     await dev.resetBuffer();
     this.sampleRateHz = rate;
     this.mode = 'adsb';
-    this.adsbDecoder.setRunning(true);
-
-    this.runLoop(dev, 131_072, (raw) => {
-      this.adsbDecoder.processBuffer(raw);
-    }, 600, () => {
-      const snap: AdsbSnapshot = this.adsbDecoder.snapshot();
-      this.sendJson('adsb', snap);
-    });
+    const gen = ++this.streamGen;
+    const w = this.ensureWorker();
+    w.postMessage({ type: 'set_mode', gen, mode: 'adsb' });
+    this.latestAdsb = { ...this.latestAdsb, running: true };
+    if (this.localClientActive) this.localCallbacks.onAdsb?.(this.latestAdsb);
+    this.runPipelinedLoop(dev, 131_072, 'adsb', gen);
   }
 
   private async startAisStream(dev: RtlSdrV4LDevice): Promise<void> {
@@ -487,14 +778,12 @@ export class BrowserHostEngine {
     await dev.resetBuffer();
     this.sampleRateHz = rate;
     this.mode = 'ais';
-    this.aisDecoder.setRunning(true);
-
-    this.runLoop(dev, 131_072, (raw) => {
-      this.aisDecoder.processBuffer(raw);
-    }, 800, () => {
-      const snap: AisSnapshot = this.aisDecoder.snapshot();
-      this.sendJson('ais', snap);
-    });
+    const gen = ++this.streamGen;
+    const w = this.ensureWorker();
+    w.postMessage({ type: 'set_mode', gen, mode: 'ais' });
+    this.latestAis = { ...this.latestAis, running: true };
+    if (this.localClientActive) this.localCallbacks.onAis?.(this.latestAis);
+    this.runPipelinedLoop(dev, 131_072, 'ais', gen);
   }
 
   private async startRadioStream(
@@ -503,9 +792,9 @@ export class BrowserHostEngine {
     demodMode: string,
     bandwidthHz: number
   ): Promise<void> {
-    const dsp = new WebRadioDsp(freqHz, demodMode, bandwidthHz, this.squelchDb, this.ecoMode);
-    this.radioDsp = dsp;
-    const rate = await dev.setSampleRate(dsp.iqRate);
+    const iqRate = this.ecoMode ? 256_000 : 1_024_000;
+    const blockIqSamples = this.ecoMode ? 16_384 : 65_536;
+    const rate = await dev.setSampleRate(iqRate);
     await dev.setCenterFreq(freqHz);
     await dev.setGain(this.gainDb);
     await dev.resetBuffer();
@@ -516,84 +805,111 @@ export class BrowserHostEngine {
     this.radioMode = demodMode.toUpperCase();
     this.bandwidthHz = bandwidthHz;
 
-    const blockBytes = dsp.blockIqSamples * 2;
-    let lastMetaMs = 0;
-
-    this.runLoop(dev, blockBytes, (raw) => {
-      const res = dsp.processUint8Iq(raw);
-      if (res.pcmBytes.length > 0) {
-        this.sendAudioPcm(res.pcmBytes);
-      }
-      if (res.waterfall) {
-        this.sendJson('waterfall', res.waterfall);
-      }
-      const now = performance.now();
-      if (now - lastMetaMs >= 80) {
-        lastMetaMs = now;
-        this.sendJson('audio_meta', {
-          type: 'audio_meta',
-          rms_db: res.rmsDb,
-          spectrum: res.spectrum,
-          sample_rate: dsp.audioRate,
-        });
-      }
+    const gen = ++this.streamGen;
+    const w = this.ensureWorker();
+    w.postMessage({
+      type: 'init_radio',
+      gen,
+      centerHz: freqHz,
+      demodMode: this.radioMode,
+      bandwidthHz,
+      squelchDb: this.squelchDb,
+      ecoMode: this.ecoMode,
     });
+
+    this.runPipelinedLoop(dev, blockIqSamples * 2, 'radio', gen);
   }
 
-  private runLoop(
+  private runPipelinedLoop(
     dev: RtlSdrV4LDevice,
     blockBytes: number,
-    onBlock: (raw: Uint8Array) => void,
-    periodicMs = 0,
-    onPeriodic?: () => void
+    streamMode: 'radio' | 'adsb' | 'ais',
+    gen: number
   ): void {
     this.streamStopFlag = false;
-    let lastPeriodicMs = performance.now();
+    this.pendingWorkerBlocks = 0;
+    const w = this.ensureWorker();
+    const IN_FLIGHT = 3;
     let flushBlocks = 2;
 
     this.streamPromise = (async () => {
-      while (!this.streamStopFlag) {
+      const queue: Promise<Uint8Array>[] = [];
+      for (let k = 0; k < IN_FLIGHT; k++) {
+        queue.push(dev.readSamples(blockBytes));
+      }
+
+      while (!this.streamStopFlag && gen === this.streamGen) {
+        const nextPromise = queue.shift()!;
+        let raw: Uint8Array;
         try {
-          const raw = await dev.readSamples(blockBytes);
-          if (this.streamStopFlag) break;
-          if (flushBlocks > 0) {
-            flushBlocks--;
-            continue;
-          }
-          onBlock(raw);
-          if (periodicMs > 0 && onPeriodic) {
-            const now = performance.now();
-            if (now - lastPeriodicMs >= periodicMs) {
-              lastPeriodicMs = now;
-              onPeriodic();
-            }
-          }
+          raw = await nextPromise;
         } catch (err) {
-          if (this.streamStopFlag) break;
+          if (this.streamStopFlag || gen !== this.streamGen) break;
           const msg = err instanceof Error ? err.message : String(err);
           this.mode = 'idle';
-          this.usbConflict = msg.toLowerCase().includes('disconnected') ? 'device_missing' : 'decoder_error';
+          this.usbConflict = msg.toLowerCase().includes('disconnected')
+            ? 'device_missing'
+            : 'decoder_error';
           this.lastError = msg;
           this.broadcastStatus();
           break;
         }
+
+        if (this.streamStopFlag || gen !== this.streamGen) break;
+
+        // Immediately queue replacement USB read before handing off to DSP worker
+        queue.push(dev.readSamples(blockBytes));
+
+        if (flushBlocks > 0) {
+          flushBlocks--;
+          continue;
+        }
+
+        if (this.pendingWorkerBlocks >= 3) {
+          continue;
+        }
+        this.pendingWorkerBlocks++;
+        const ab = raw.buffer as ArrayBuffer;
+        w.postMessage({ type: 'iq', gen, mode: streamMode, buffer: ab }, [ab]);
       }
+
+      // Drain remaining in-flight USB reads cleanly so next mode starts fresh
+      await Promise.allSettled(queue);
     })();
   }
 
   private async runGpsCapture(dev: RtlSdrV4LDevice, runningFlag: boolean): Promise<GpsSnapshot> {
     this.latestGps = { ...this.latestGps, scanning: true, running: runningFlag };
+    if (this.localClientActive) this.localCallbacks.onGps?.(this.latestGps);
     this.sendJson('gps', this.latestGps);
 
     await dev.setSampleRate(GPS_SAMPLE_RATE);
     await dev.setCenterFreq(GPS_L1_HZ);
     await dev.setGain(this.gainDb);
     await dev.resetBuffer();
-    // Flush stale FIFO, then capture 65536 bytes (~16 ms = 16 epochs)
     await dev.readSamples(32_768);
     const raw = await dev.readSamples(65_536);
-    const snap = await acquireGpsL1Snapshot(raw, this.biasT, this.ecoMode, runningFlag);
+
+    const w = this.ensureWorker();
+    const id = ++this.workerTaskSeq;
+    const snap = await new Promise<GpsSnapshot>((resolve, reject) => {
+      this.pendingGps.set(id, { resolve, reject });
+      const ab = raw.buffer as ArrayBuffer;
+      w.postMessage(
+        {
+          type: 'gps_capture',
+          id,
+          buffer: ab,
+          biasT: this.biasT,
+          ecoMode: this.ecoMode,
+          running: runningFlag,
+        },
+        [ab]
+      );
+    });
+
     this.latestGps = snap;
+    if (this.localClientActive) this.localCallbacks.onGps?.(snap);
     this.sendJson('gps', snap);
     return snap;
   }
@@ -602,13 +918,14 @@ export class BrowserHostEngine {
     this.mode = 'gps';
     this.sampleRateHz = GPS_SAMPLE_RATE;
     this.streamStopFlag = false;
+    const gen = ++this.streamGen;
 
     this.streamPromise = (async () => {
-      while (!this.streamStopFlag) {
+      while (!this.streamStopFlag && gen === this.streamGen) {
         try {
           await this.runGpsCapture(dev, true);
         } catch (err) {
-          if (this.streamStopFlag) break;
+          if (this.streamStopFlag || gen !== this.streamGen) break;
           this.mode = 'idle';
           this.usbConflict = 'decoder_error';
           this.lastError = err instanceof Error ? err.message : String(err);
@@ -617,11 +934,12 @@ export class BrowserHostEngine {
         }
         const waitMs = this.ecoMode ? 6000 : 4000;
         const step = 200;
-        for (let elapsed = 0; elapsed < waitMs && !this.streamStopFlag; elapsed += step) {
+        for (let elapsed = 0; elapsed < waitMs && !this.streamStopFlag && gen === this.streamGen; elapsed += step) {
           await new Promise((r) => setTimeout(r, step));
         }
       }
       this.latestGps = { ...this.latestGps, running: false, scanning: false };
+      if (this.localClientActive) this.localCallbacks.onGps?.(this.latestGps);
       this.sendJson('gps', this.latestGps);
     })();
   }
@@ -649,24 +967,47 @@ export class BrowserHostEngine {
     return this.presetFmFreqsHz;
   }
 
+  public async executeLocalCommand<T = unknown>(
+    path: string,
+    body: Record<string, unknown> = {}
+  ): Promise<T> {
+    let result!: { status: number; body: unknown };
+    const p = this.cmdChain.then(async () => {
+      result = await this.dispatchCommand(path, body);
+    });
+    this.cmdChain = p.catch(() => {});
+    await p;
+    if (result.status >= 400) {
+      const detail =
+        result.body && typeof result.body === 'object' && 'detail' in result.body
+          ? String((result.body as { detail: unknown }).detail)
+          : `HTTP ${result.status}`;
+      throw new Error(detail);
+    }
+    return result.body as T;
+  }
+
   private async handleRelayCommand(msg: Record<string, unknown>): Promise<void> {
     const cmdId = String(msg.id || '');
     const path = String(msg.path || '');
     const body = (msg.body && typeof msg.body === 'object' ? msg.body : {}) as Record<string, unknown>;
+    const result = await this.dispatchCommand(path, body);
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(
+        JSON.stringify({
+          type: 'cmd_res',
+          id: cmdId,
+          status: result.status,
+          body: result.body,
+        })
+      );
+    }
+  }
 
-    const reply = (status: number, resBody: unknown) => {
-      if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-        this.ws.send(
-          JSON.stringify({
-            type: 'cmd_res',
-            id: cmdId,
-            status,
-            body: resBody,
-          })
-        );
-      }
-    };
-
+  private async dispatchCommand(
+    path: string,
+    body: Record<string, unknown>
+  ): Promise<{ status: number; body: unknown }> {
     try {
       if (path === '/api/location') {
         const lat = Number(body.lat ?? 22.3193);
@@ -674,11 +1015,9 @@ export class BrowserHostEngine {
         this.userLat = lat;
         this.userLon = lon;
         this.locationSource = String(body.source || 'browser');
-        this.adsbDecoder.setReferenceLocation(lat, lon);
-        this.aisDecoder.setReferenceLocation(lat, lon);
+        this.ensureWorker().postMessage({ type: 'set_location', lat, lon });
         this.broadcastStatus();
-        reply(200, { status: this.statusSnapshot() });
-        return;
+        return { status: 200, body: { status: this.statusSnapshot() } };
       }
 
       if (path === '/api/hardware/release') {
@@ -693,8 +1032,7 @@ export class BrowserHostEngine {
           this.sdr = null;
         }
         this.broadcastStatus();
-        reply(200, this.statusSnapshot());
-        return;
+        return { status: 200, body: this.statusSnapshot() };
       }
 
       if (path === '/api/mode/adsb') {
@@ -709,8 +1047,7 @@ export class BrowserHostEngine {
         const dev = await this.prepareModeTransition(gain, reqBias);
         await this.startAdsbStream(dev);
         this.broadcastStatus();
-        reply(200, this.statusSnapshot());
-        return;
+        return { status: 200, body: this.statusSnapshot() };
       }
 
       if (path === '/api/mode/ais') {
@@ -725,8 +1062,7 @@ export class BrowserHostEngine {
         const dev = await this.prepareModeTransition(gain, reqBias);
         await this.startAisStream(dev);
         this.broadcastStatus();
-        reply(200, this.statusSnapshot());
-        return;
+        return { status: 200, body: this.statusSnapshot() };
       }
 
       if (path === '/api/mode/radio') {
@@ -748,11 +1084,15 @@ export class BrowserHostEngine {
           this.activeFreqHz === freq &&
           reqGain === undefined &&
           reqBias === undefined &&
-          this.radioDsp !== null &&
           this.streamPromise !== null;
 
-        if (sameCenter && this.radioDsp) {
-          this.radioDsp.updateDemodParams(rMode, bw, this.squelchDb);
+        if (sameCenter) {
+          this.ensureWorker().postMessage({
+            type: 'update_radio',
+            demodMode: rMode,
+            bandwidthHz: bw,
+            squelchDb: this.squelchDb,
+          });
           this.radioMode = rMode;
           this.bandwidthHz = bw;
           this.activePresetId = presetId;
@@ -770,8 +1110,7 @@ export class BrowserHostEngine {
           await this.startRadioStream(dev, freq, rMode, bw);
         }
         this.broadcastStatus();
-        reply(200, this.statusSnapshot());
-        return;
+        return { status: 200, body: this.statusSnapshot() };
       }
 
       if (path === '/api/radio/scan-fm') {
@@ -791,12 +1130,27 @@ export class BrowserHostEngine {
           99_000_000, 101_100_000, 103_200_000, 105_300_000, 107_400_000,
         ];
         const measured: Record<number, number> = {};
+        const w = this.ensureWorker();
         for (const c of centers) {
           await dev.setCenterFreq(c);
           await dev.resetBuffer();
           await dev.readSamples(32_768);
           const iq = await dev.readSamples(262_144);
-          measureFmHopPower(iq, c, 2_400_000, freqs, measured);
+          const id = ++this.workerTaskSeq;
+          const hop = await new Promise<Record<number, number>>((resolve) => {
+            this.pendingFmHop.set(id, resolve);
+            const ab = iq.buffer as ArrayBuffer;
+            w.postMessage(
+              { type: 'fm_hop', id, buffer: ab, centerHz: c, sampleRate: 2_400_000, targetFreqsHz: freqs },
+              [ab]
+            );
+          });
+          for (const [k, v] of Object.entries(hop)) {
+            const f = Number(k);
+            if (measured[f] === undefined || v > measured[f]) {
+              measured[f] = v;
+            }
+          }
         }
 
         if (prevMode === 'radio' && prevFreq !== null) {
@@ -805,8 +1159,10 @@ export class BrowserHostEngine {
           this.mode = 'idle';
         }
         this.broadcastStatus();
-        reply(200, { scanned_count: Object.keys(measured).length, measured_db: measured });
-        return;
+        return {
+          status: 200,
+          body: { scanned_count: Object.keys(measured).length, measured_db: measured },
+        };
       }
 
       if (path === '/api/mode/gps') {
@@ -822,8 +1178,7 @@ export class BrowserHostEngine {
         await this.runGpsCapture(dev, true);
         this.startGpsStream(dev);
         this.broadcastStatus();
-        reply(200, { status: this.statusSnapshot(), gps: this.latestGps });
-        return;
+        return { status: 200, body: { status: this.statusSnapshot(), gps: this.latestGps } };
       }
 
       if (path === '/api/gps/locate') {
@@ -849,16 +1204,20 @@ export class BrowserHostEngine {
           this.mode = 'idle';
         }
         this.broadcastStatus();
-        reply(200, { gps: gpsSnap, resumed_mode: resumedMode, status: this.statusSnapshot() });
-        return;
+        return {
+          status: 200,
+          body: { gps: gpsSnap, resumed_mode: resumedMode, status: this.statusSnapshot() },
+        };
       }
 
       if (path === '/api/hardware/settings') {
         if (body.bias_t === true && !body.confirm_bias_t) {
-          reply(400, {
-            detail: 'Enabling Bias-T requires explicit confirmation (powered LNA/active antenna only).',
-          });
-          return;
+          return {
+            status: 400,
+            body: {
+              detail: 'Enabling Bias-T requires explicit confirmation (powered LNA/active antenna only).',
+            },
+          };
         }
 
         let needRestart = false;
@@ -879,8 +1238,13 @@ export class BrowserHostEngine {
         }
         if (typeof body.squelch_db === 'number') {
           this.squelchDb = Math.max(-100, Math.min(0, body.squelch_db));
-          if (this.mode === 'radio' && !needRestart && this.radioDsp) {
-            this.radioDsp.updateDemodParams(this.radioMode, this.bandwidthHz, this.squelchDb);
+          if (this.mode === 'radio' && !needRestart) {
+            this.ensureWorker().postMessage({
+              type: 'update_radio',
+              demodMode: this.radioMode,
+              bandwidthHz: this.bandwidthHz,
+              squelchDb: this.squelchDb,
+            });
           }
         }
 
@@ -899,18 +1263,17 @@ export class BrowserHostEngine {
           }
         }
         this.broadcastStatus();
-        reply(200, this.statusSnapshot());
-        return;
+        return { status: 200, body: this.statusSnapshot() };
       }
 
-      reply(404, { detail: `Unsupported command path: ${path}` });
+      return { status: 404, body: { detail: `Unsupported command path: ${path}` } };
     } catch (err) {
       const errText = err instanceof Error ? err.message : String(err);
       this.mode = 'idle';
       this.usbConflict = 'decoder_error';
       this.lastError = errText;
       this.broadcastStatus();
-      reply(409, { detail: errText });
+      return { status: 409, body: { detail: errText } };
     }
   }
 }

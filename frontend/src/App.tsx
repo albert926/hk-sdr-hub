@@ -12,6 +12,7 @@ import { RoleStarterModal, UserRole } from './components/RoleStarterModal';
 import { TopBar } from './components/TopBar';
 import { ThemeId, applyTheme, getSavedTheme } from './theme';
 import { BrowserHostEngine, BrowserHostUiState } from './webusb/browserHostEngine';
+import { rankFmNetworksLocal } from './webusb/dsp';
 import { isWebUsbSupported } from './webusb/webusbTypes';
 import {
   AdsbSnapshot,
@@ -105,7 +106,10 @@ export const App: React.FC = () => {
 
   const playerRef = useRef<PcmStreamPlayer | null>(null);
   const browserHostRef = useRef<BrowserHostEngine | null>(null);
+  const measuredFmDbRef = useRef<Record<number, number>>({});
   const webUsbSupported = isWebUsbSupported();
+  const isLocalBrowserHost = browserHostState.status === 'hosting';
+  const isHostAndClient = isLocalBrowserHost && userRole === 'both';
 
   if (!browserHostRef.current) {
     browserHostRef.current = new BrowserHostEngine((nextState) => {
@@ -114,10 +118,31 @@ export const App: React.FC = () => {
   }
 
   useEffect(() => {
+    browserHostRef.current?.setLocalCallbacks({
+      onStatus: (s) => {
+        setStatus(s);
+        setGainDraft(s.gain_db);
+      },
+      onAdsb: (snap) => setAdsbSnap(snap),
+      onAis: (snap) => setAisSnap(snap),
+      onWaterfall: (frame) => setWaterfallFrame(frame),
+      onGps: (snap) => setGpsSnap(snap),
+      onAudio: (pcmBuffer, sampleRate, meta) => {
+        playerRef.current?.feedLocalPcm(pcmBuffer, sampleRate, meta);
+      },
+    });
     return () => {
       void browserHostRef.current?.stopHosting();
     };
   }, []);
+
+  useEffect(() => {
+    browserHostRef.current?.setAntennaProfiles(antennaProfiles);
+  }, [antennaProfiles]);
+
+  useEffect(() => {
+    browserHostRef.current?.setLocalClientActive(userRole !== 'host');
+  }, [userRole]);
 
   useEffect(() => {
     const player = new PcmStreamPlayer(
@@ -156,6 +181,9 @@ export const App: React.FC = () => {
   }, [hostBaseUrl]);
 
   useEffect(() => {
+    if (isLocalBrowserHost) {
+      return;
+    }
     let alive = true;
     const sockets: WebSocket[] = [];
 
@@ -194,11 +222,12 @@ export const App: React.FC = () => {
       alive = false;
       sockets.forEach((ws) => ws.close());
     };
-  }, [hostBaseUrl]);
+  }, [hostBaseUrl, isLocalBrowserHost]);
 
   useEffect(() => {
     const player = playerRef.current;
     if (!player) return;
+    player.setLocalMode(isHostAndClient);
     if (status?.mode === 'radio') {
       player.connect();
     } else {
@@ -206,7 +235,21 @@ export const App: React.FC = () => {
       setAudioMeta(EMPTY_AUDIO_META);
       setWaterfallFrame(null);
     }
-  }, [status?.mode]);
+  }, [status?.mode, isHostAndClient]);
+
+  const callControl = useCallback(
+    async <T,>(
+      path: string,
+      body: Record<string, unknown>,
+      fallback: () => Promise<T>
+    ): Promise<T> => {
+      if (isLocalBrowserHost && browserHostRef.current) {
+        return browserHostRef.current.executeLocalCommand<T>(path, body);
+      }
+      return fallback();
+    },
+    [isLocalBrowserHost]
+  );
 
   const handleSelectMode = useCallback(
     async (mode: 'adsb' | 'ais' | 'radio' | 'gps') => {
@@ -214,15 +257,19 @@ export const App: React.FC = () => {
       setBusyMode(mode);
       try {
         if (mode === 'adsb') {
-          const next = await api.startAdsb();
+          const next = await callControl('/api/mode/adsb', {}, () => api.startAdsb());
           setStatus(next);
           setGainDraft(next.gain_db);
         } else if (mode === 'ais') {
-          const next = await api.startAis();
+          const next = await callControl('/api/mode/ais', {}, () => api.startAis());
           setStatus(next);
           setGainDraft(next.gain_db);
         } else if (mode === 'gps') {
-          const res = await api.startGps();
+          const res = await callControl<{ status: HardwareStatus; gps: GpsSnapshot }>(
+            '/api/mode/gps',
+            {},
+            () => api.startGps()
+          );
           setStatus(res.status);
           setGpsSnap(res.gps);
           setGainDraft(res.status.gain_db);
@@ -232,23 +279,30 @@ export const App: React.FC = () => {
           const rMode =
             status?.radio_mode && status.radio_mode !== 'RAW' ? status.radio_mode : 'WFM';
           const bw = status?.bandwidth_hz || 200000;
-          const next = await api.tuneRadio({
+          const payload = {
             frequency_hz: freq,
             mode: rMode,
             bandwidth_hz: bw,
             preset_id: status?.active_preset_id ?? null,
             preset_name: status?.active_preset_name ?? 'RTHK Radio 2 (Mt Gough)',
-          });
+          };
+          const next = await callControl('/api/mode/radio', payload, () => api.tuneRadio(payload));
           setStatus(next);
           setGainDraft(next.gain_db);
         }
       } catch {
-        api.getStatus().then(setStatus).catch(() => {});
+        if (isLocalBrowserHost && browserHostRef.current) {
+          setStatus(browserHostRef.current.statusSnapshot());
+        } else {
+          api.getStatus().then(setStatus).catch(() => {});
+        }
       } finally {
         setBusyMode(null);
       }
     },
     [
+      callControl,
+      isLocalBrowserHost,
       status?.active_freq_hz,
       status?.radio_mode,
       status?.bandwidth_hz,
@@ -272,37 +326,51 @@ export const App: React.FC = () => {
 
   const handleGainCommit = async (gainDb: number) => {
     try {
-      const next = await api.updateSettings({ gain_db: gainDb });
+      const next = await callControl('/api/hardware/settings', { gain_db: gainDb }, () =>
+        api.updateSettings({ gain_db: gainDb })
+      );
       setStatus(next);
     } catch {
-      api.getStatus().then(setStatus).catch(() => {});
+      if (isLocalBrowserHost && browserHostRef.current) {
+        setStatus(browserHostRef.current.statusSnapshot());
+      } else {
+        api.getStatus().then(setStatus).catch(() => {});
+      }
     }
   };
 
   const handleSquelchCommit = async (squelchDb: number) => {
     try {
-      const next = await api.updateSettings({ squelch_db: squelchDb });
+      const next = await callControl('/api/hardware/settings', { squelch_db: squelchDb }, () =>
+        api.updateSettings({ squelch_db: squelchDb })
+      );
       setStatus(next);
     } catch {
-      api.getStatus().then(setStatus).catch(() => {});
+      if (isLocalBrowserHost && browserHostRef.current) {
+        setStatus(browserHostRef.current.statusSnapshot());
+      } else {
+        api.getStatus().then(setStatus).catch(() => {});
+      }
     }
   };
 
   const handleToggleBiasT = async (enable: boolean) => {
-    const next = await api.updateSettings({
-      bias_t: enable,
-      confirm_bias_t: enable,
-    });
+    const payload = { bias_t: enable, confirm_bias_t: enable };
+    const next = await callControl('/api/hardware/settings', payload, () =>
+      api.updateSettings(payload)
+    );
     setStatus(next);
   };
 
   const handleToggleEcoMode = async (enable: boolean) => {
-    const next = await api.updateSettings({ eco_mode: enable });
+    const next = await callControl('/api/hardware/settings', { eco_mode: enable }, () =>
+      api.updateSettings({ eco_mode: enable })
+    );
     setStatus(next);
   };
 
   const handleReleaseDongle = async () => {
-    const next = await api.releaseDongle();
+    const next = await callControl('/api/hardware/release', {}, () => api.releaseDongle());
     setStatus(next);
   };
 
@@ -341,19 +409,36 @@ export const App: React.FC = () => {
     setViewMode('radio');
     await playerRef.current?.ensureAudioReady();
     try {
-      const next = await api.tuneRadio(params);
+      const next = await callControl('/api/mode/radio', params, () => api.tuneRadio(params));
       setStatus(next);
       setGainDraft(next.gain_db);
     } catch {
-      api.getStatus().then(setStatus).catch(() => {});
+      if (isLocalBrowserHost && browserHostRef.current) {
+        setStatus(browserHostRef.current.statusSnapshot());
+      } else {
+        api.getStatus().then(setStatus).catch(() => {});
+      }
     }
   };
 
   const handleScanFmBand = async () => {
     setScanningFm(true);
     try {
-      const res = await api.scanFmBand();
-      setFmNetworks(res.fm_networks || []);
+      if (isLocalBrowserHost && browserHostRef.current) {
+        const res = await browserHostRef.current.executeLocalCommand<{
+          scanned_count: number;
+          measured_db?: Record<number, number>;
+        }>('/api/radio/scan-fm');
+        if (res.measured_db) {
+          measuredFmDbRef.current = res.measured_db;
+        }
+        const lat = status?.user_lat ?? 22.3193;
+        const lon = status?.user_lon ?? 114.1694;
+        setFmNetworks((prev) => rankFmNetworksLocal(prev, lat, lon, measuredFmDbRef.current));
+      } else {
+        const res = await api.scanFmBand();
+        setFmNetworks(res.fm_networks || []);
+      }
     } finally {
       setScanningFm(false);
     }
@@ -368,9 +453,25 @@ export const App: React.FC = () => {
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         try {
-          const res = await api.setLocation(pos.coords.latitude, pos.coords.longitude, 'device_gps');
-          setStatus(res.status);
-          setFmNetworks(res.fm_networks);
+          if (isLocalBrowserHost && browserHostRef.current) {
+            const res = await browserHostRef.current.executeLocalCommand<{ status: HardwareStatus }>(
+              '/api/location',
+              { lat: pos.coords.latitude, lon: pos.coords.longitude, source: 'device_gps' }
+            );
+            setStatus(res.status);
+            setFmNetworks((prev) =>
+              rankFmNetworksLocal(
+                prev,
+                pos.coords.latitude,
+                pos.coords.longitude,
+                measuredFmDbRef.current
+              )
+            );
+          } else {
+            const res = await api.setLocation(pos.coords.latitude, pos.coords.longitude, 'device_gps');
+            setStatus(res.status);
+            setFmNetworks(res.fm_networks);
+          }
           setGpsNotice(
             `Map synced to device GPS (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})`
           );
@@ -391,7 +492,11 @@ export const App: React.FC = () => {
     setGpsBusy(true);
     setGpsNotice('Pausing map briefly to scan 1575.42 MHz GPS L1...');
     try {
-      const res = await api.locateViaGps();
+      const res = await callControl<{ gps: GpsSnapshot; resumed_mode: string; status: HardwareStatus }>(
+        '/api/gps/locate',
+        {},
+        () => api.locateViaGps()
+      );
       setGpsSnap(res.gps);
       setStatus(res.status);
       setGpsNotice(`${res.gps.fix_status} — resumed ${res.resumed_mode.toUpperCase()}`);

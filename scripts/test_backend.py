@@ -228,6 +228,10 @@ def test_relay_hub_host_and_client_flow() -> None:
     assert no_host.status_code == 503
 
     with client.websocket_connect("/ws/host?name=MacBook-V4L") as host_ws:
+        init_sub = host_ws.receive_json()
+        assert init_sub["type"] == "subscribers"
+        assert init_sub["data"]["audio"] == 0
+
         host_ws.send_json({"type": "ping"})
         pong = host_ws.receive_json()
         assert pong == {"type": "pong"}
@@ -278,8 +282,12 @@ def test_relay_hub_host_and_client_flow() -> None:
     from backend.relay_server import hub
 
     class _FakeHostWs:
+        def __init__(self) -> None:
+            self.sent: list[dict] = []
+
         async def send_text(self, text: str) -> None:
             msg = json.loads(text)
+            self.sent.append(msg)
             if msg.get("type") == "cmd" and msg.get("path") == "/api/radio/scan-fm":
                 hub.resolve_command(
                     {
@@ -291,9 +299,16 @@ def test_relay_hub_host_and_client_flow() -> None:
                 )
 
     async def _run_scan_check() -> None:
-        hub.host_ws = _FakeHostWs()  # type: ignore[assignment]
+        fake_ws = _FakeHostWs()
+        hub.host_ws = fake_ws  # type: ignore[assignment]
         hub.latest_status = {"mode": "idle", "user_lat": 22.3193, "user_lon": 114.1694}
+        q_audio: asyncio.Queue = asyncio.Queue()
+        hub.audio_queues.add(q_audio)
         try:
+            await hub.send_subscribers()
+            assert fake_ws.sent[-1]["type"] == "subscribers"
+            assert fake_ws.sent[-1]["data"]["audio"] == 1
+
             transport = httpx.ASGITransport(app=relay_app)
             async with httpx.AsyncClient(transport=transport, base_url="http://test") as ac:
                 scan_res = await ac.post("/api/radio/scan-fm")
@@ -302,6 +317,7 @@ def test_relay_hub_host_and_client_flow() -> None:
                 assert scan_json["scanned_count"] == 1
                 assert len(scan_json["fm_networks"]) >= 14
         finally:
+            hub.audio_queues.discard(q_audio)
             hub.host_ws = None
             hub.latest_status = None
 

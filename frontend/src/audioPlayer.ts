@@ -18,6 +18,7 @@ export class PcmStreamPlayer {
   private inputSampleRate = 48000;
   private reconnectTimer: number | null = null;
   private shouldStayConnected = false;
+  private localMode = false;
   private onMeta?: (meta: AudioMeta) => void;
   private onStateChange?: (connected: boolean, needsGesture: boolean) => void;
 
@@ -69,7 +70,39 @@ export class PcmStreamPlayer {
     return !suspended;
   }
 
+  public setLocalMode(local: boolean): void {
+    this.localMode = local;
+    if (local) {
+      this.shouldStayConnected = false;
+      if (this.reconnectTimer !== null) {
+        window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      if (this.ws) {
+        this.ws.close();
+        this.ws = null;
+      }
+      const suspended = !this.ctx || this.ctx.state !== 'running';
+      this.onStateChange?.(true, suspended);
+    }
+  }
+
+  public feedLocalPcm(buffer: ArrayBuffer, sampleRate: number, meta?: AudioMeta): void {
+    if (sampleRate > 0) {
+      this.inputSampleRate = sampleRate;
+    }
+    if (meta) {
+      this.onMeta?.(meta);
+    }
+    this.schedulePcmChunk(buffer);
+  }
+
   public connect(): void {
+    if (this.localMode) {
+      const suspended = !this.ctx || this.ctx.state !== 'running';
+      this.onStateChange?.(true, suspended);
+      return;
+    }
     this.shouldStayConnected = true;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
@@ -146,9 +179,9 @@ export class PcmStreamPlayer {
     }
 
     const now = this.ctx.currentTime;
-    // Keep latency tight (~60-250ms): reset schedule if fallen behind or drifted too far ahead
-    if (this.nextPlayTime < now + 0.015 || this.nextPlayTime > now + 0.35) {
-      this.nextPlayTime = now + 0.06;
+    // Keep latency tight (~75-450ms): reset schedule if fallen behind or drifted too far ahead
+    if (this.nextPlayTime < now + 0.01 || this.nextPlayTime > now + 0.45) {
+      this.nextPlayTime = now + 0.075;
     }
 
     const src = this.ctx.createBufferSource();
