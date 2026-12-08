@@ -179,7 +179,7 @@ export const RadioView: React.FC<RadioViewProps> = ({
         scrollDirRef.current = 'up';
         anchorScrollTopRef.current = currentTop;
       }
-      if (spectrumHidden && anchorScrollTopRef.current - currentTop > 18) {
+      if (spectrumHidden && anchorScrollTopRef.current - currentTop > 140) {
         scrollLockUntilRef.current = now + 320;
         anchorScrollTopRef.current = currentTop;
         setSpectrumHidden(false);
