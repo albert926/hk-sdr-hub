@@ -4,7 +4,9 @@ import {
   Layers,
   Leaf,
   Palette,
+  Pause,
   Plane,
+  Play,
   Power,
   Radio,
   Satellite,
@@ -101,7 +103,7 @@ export const TopBar: React.FC<TopBarProps> = ({
       statusText = status.sdrpp_running ? 'SDR++ active' : 'USB busy';
     } else if (status.released_for_sdrpp) {
       statusDotColor = 'bg-[#85858b]';
-      statusText = 'Released';
+      statusText = 'Paused';
     } else if (activeMode !== 'idle') {
       statusDotColor = 'bg-[#4cc38a]';
       statusText = 'Live';
@@ -127,6 +129,11 @@ export const TopBar: React.FC<TopBarProps> = ({
     { id: 'radio', label: 'Radio', Icon: Radio },
     { id: 'gps', label: 'GPS', Icon: Satellite },
   ];
+
+  const isRunning = activeMode !== 'idle';
+  const canTogglePause = Boolean(
+    status && (!status.relay_mode || status.host_online || status.dongle_connected)
+  );
 
   const handleConfirmBias = async (next: boolean) => {
     setBiasSaving(true);
@@ -248,6 +255,39 @@ export const TopBar: React.FC<TopBarProps> = ({
               </span>
             )}
           </div>
+
+          {canTogglePause && (
+            <button
+              type="button"
+              disabled={busyMode !== null}
+              onClick={() => {
+                if (isRunning) {
+                  onReleaseDongle();
+                } else {
+                  onSelectMode(viewMode);
+                }
+              }}
+              title={isRunning ? 'Pause SDR & waterfall to cool down' : 'Resume SDR receiver'}
+              aria-label={isRunning ? 'Pause SDR receiver' : 'Resume SDR receiver'}
+              className={`h-8 px-2.5 sm:px-3 rounded-full flex items-center gap-1.5 text-[12px] font-medium border transition-colors cursor-pointer whitespace-nowrap disabled:opacity-60 ${
+                isRunning
+                  ? 'bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border-[var(--hk-border)]'
+                  : 'bg-[var(--hk-accent)] text-[var(--hk-accent-fg)] border-transparent'
+              }`}
+            >
+              {isRunning ? (
+                <>
+                  <Pause className="w-3.5 h-3.5 text-[#d99b26] stroke-[1.8]" />
+                  <span className="hidden sm:inline">Pause</span>
+                </>
+              ) : (
+                <>
+                  <Play className="w-3.5 h-3.5 fill-current stroke-[1.6]" />
+                  <span>Resume</span>
+                </>
+              )}
+            </button>
+          )}
 
           <div className="relative" ref={popoverRef}>
             <button

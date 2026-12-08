@@ -370,8 +370,13 @@ export const App: React.FC = () => {
   };
 
   const handleReleaseDongle = async () => {
-    const next = await callControl('/api/hardware/release', {}, () => api.releaseDongle());
-    setStatus(next);
+    setBusyMode('idle');
+    try {
+      const next = await callControl('/api/hardware/release', {}, () => api.releaseDongle());
+      setStatus(next);
+    } finally {
+      setBusyMode(null);
+    }
   };
 
   const handleStartBrowserHost = useCallback(
