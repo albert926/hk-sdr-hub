@@ -19,6 +19,11 @@ DEFAULT_MOVE_SPEED_KT: Dict[str, float] = {
     "adsb": 20.0,
 }
 
+DEFAULT_WEBHOOK_URL: Dict[str, str] = {
+    "ais": "https://chat.youreallyneedalife.fyi/hookshot/webhook/e0688be8-4ff0-4b2d-b03b-939ae8da80b8",
+    "adsb": "https://chat.youreallyneedalife.fyi/hookshot/webhook/18c82b89-6670-4261-ae52-8b7841bf3634",
+}
+
 _STOPPED_STATUS_WORDS = ("moored", "anchored", "at anchor", "aground", "not under command")
 _MOVING_STATUS_WORDS = ("under way", "underway", "sailing", "fishing", "engaged in")
 
@@ -663,8 +668,17 @@ class TrackerService:
                             content=str(ev["message"]).encode("utf-8"),
                             headers={"Title": f"HK SDR {ev['kind'].upper()} Alert"},
                         )
+                    elif "/hookshot/" in url:
+                        await client.post(
+                            url,
+                            json={
+                                "text": f"[HK SDR {ev['kind'].upper()}] {ev['message']}",
+                                "username": f"HK SDR {ev['kind'].upper()}",
+                            },
+                        )
                     else:
                         payload = {k: v for k, v in ev.items() if k != "webhook_url"}
+                        payload.setdefault("text", f"[HK SDR {ev['kind'].upper()}] {ev['message']}")
                         await client.post(url, json=payload)
                 except Exception:
                     pass
@@ -730,7 +744,11 @@ class TrackerService:
         min_speed_kt = _to_float(payload.get("min_speed_kt"))
         max_speed_kt = _to_float(payload.get("max_speed_kt"))
         max_dist_nm = _to_float(payload.get("max_dist_nm"))
-        webhook_url = str(payload.get("webhook_url") or "").strip()
+        raw_webhook = payload.get("webhook_url")
+        if raw_webhook is None:
+            webhook_url = DEFAULT_WEBHOOK_URL[kind]
+        else:
+            webhook_url = str(raw_webhook).strip()
         created_at = _to_float(payload.get("created_at")) or time.time()
 
         with self._lock:

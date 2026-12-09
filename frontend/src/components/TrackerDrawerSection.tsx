@@ -81,6 +81,10 @@ export const TrackerDrawerSection: React.FC<TrackerDrawerSectionProps> = ({
   onSelectTarget,
 }) => {
   const defaultMoveKt = kind === 'ais' ? '0.5' : '20';
+  const defaultWebhookUrl =
+    kind === 'ais'
+      ? 'https://chat.youreallyneedalife.fyi/hookshot/webhook/e0688be8-4ff0-4b2d-b03b-939ae8da80b8'
+      : 'https://chat.youreallyneedalife.fyi/hookshot/webhook/18c82b89-6670-4261-ae52-8b7841bf3634';
 
   const [rules, setRules] = useState<WatchRule[]>([]);
   const [alerts, setAlerts] = useState<AlertEvent[]>([]);
@@ -99,7 +103,7 @@ export const TrackerDrawerSection: React.FC<TrackerDrawerSectionProps> = ({
   const [minSpeedKt, setMinSpeedKt] = useState('');
   const [maxSpeedKt, setMaxSpeedKt] = useState('');
   const [maxDistNm, setMaxDistNm] = useState('');
-  const [webhookUrl, setWebhookUrl] = useState('');
+  const [webhookUrl, setWebhookUrl] = useState(defaultWebhookUrl);
   const [savingRule, setSavingRule] = useState(false);
 
   const [sinceHours, setSinceHours] = useState<number>(24);
@@ -139,14 +143,19 @@ export const TrackerDrawerSection: React.FC<TrackerDrawerSectionProps> = ({
   }, [tab, kind, sinceHours, watchedOnly, alertRefreshTick]);
 
   useEffect(() => {
+    setWebhookUrl(defaultWebhookUrl);
+  }, [defaultWebhookUrl]);
+
+  useEffect(() => {
     if (!prefill) return;
     setTargetId(prefill.target_id);
     setLabel(prefill.label);
     setAlertMove(true);
     setAlertStop(true);
     setAlertAppear(true);
+    setWebhookUrl(defaultWebhookUrl);
     setShowForm(true);
-  }, [prefill?.nonce]);
+  }, [prefill?.nonce, defaultWebhookUrl]);
 
   const handleSaveRule = async (e: React.FormEvent) => {
     e.preventDefault();
