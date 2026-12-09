@@ -2,17 +2,25 @@
 
 from __future__ import annotations
 
+import asyncio
+import html
 import math
 import sqlite3
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
+from urllib.parse import quote
 
 import httpx
 
 from backend.config import TRACKS_DB_PATH
+from backend.enrichment import enrich_aircraft, enrich_vessel
+
+HKT_TZ = timezone(timedelta(hours=8))
+LIVE_HUB_URL = "https://sdr.alberttalkstech.com"
 
 DEFAULT_MOVE_SPEED_KT: Dict[str, float] = {
     "ais": 0.5,
@@ -276,6 +284,7 @@ class TrackerService:
                 {
                     "target_id": hex_id,
                     "name": callsign or hex_id,
+                    "callsign": callsign or None,
                     "sublabel": squawk or (ac.get("category") or ""),
                     "ts": ts,
                     "lat": lat,
@@ -324,6 +333,11 @@ class TrackerService:
                     "target_id": mmsi,
                     "name": name,
                     "sublabel": sublabel,
+                    "shiptype_text": shiptype or None,
+                    "destination": dest or None,
+                    "imo": _to_int(v.get("imo")),
+                    "length_m": _to_float(v.get("length_m")),
+                    "beam_m": _to_float(v.get("beam_m")),
                     "ts": ts,
                     "lat": lat,
                     "lon": lon,
@@ -445,16 +459,23 @@ class TrackerService:
                     if rule["alert_on_appear"]:
                         if prev is None or (now - float(prev.get("seen_ts", 0.0))) > 600.0:
                             if self._can_fire(rule_id, tid, "appeared", now):
+                                kind_label = "ADS-B" if kind == "adsb" else "AIS"
+                                display_ref = (
+                                    f"{name} ({tid})"
+                                    if name.upper() != tid.upper() and tid.upper() not in name.upper()
+                                    else name
+                                )
                                 events_out.append(
                                     self._insert_alert_locked(
                                         rule,
                                         tid,
                                         name,
                                         "appeared",
-                                        f"{name} ({tid}) detected on {kind.upper()}",
+                                        f"{display_ref} detected on {kind_label}",
                                         now,
                                         lat,
                                         lon,
+                                        item=item,
                                     )
                                 )
 
@@ -489,6 +510,7 @@ class TrackerService:
                                     now,
                                     lat,
                                     lon,
+                                    item=item,
                                 )
                             )
 
@@ -505,6 +527,7 @@ class TrackerService:
                                     now,
                                     lat,
                                     lon,
+                                    item=item,
                                 )
                             )
 
@@ -527,6 +550,7 @@ class TrackerService:
                                             now,
                                             lat,
                                             lon,
+                                            item=item,
                                         )
                                     )
                         if max_alt is not None and alt_ft >= max_alt:
@@ -543,6 +567,7 @@ class TrackerService:
                                             now,
                                             lat,
                                             lon,
+                                            item=item,
                                         )
                                     )
 
@@ -565,6 +590,7 @@ class TrackerService:
                                             now,
                                             lat,
                                             lon,
+                                            item=item,
                                         )
                                     )
                         if max_spd is not None and spd >= max_spd:
@@ -581,6 +607,7 @@ class TrackerService:
                                             now,
                                             lat,
                                             lon,
+                                            item=item,
                                         )
                                     )
 
@@ -601,6 +628,7 @@ class TrackerService:
                                         now,
                                         lat,
                                         lon,
+                                        item=item,
                                     )
                                 )
 
@@ -627,6 +655,7 @@ class TrackerService:
         ts: float,
         lat: Optional[float],
         lon: Optional[float],
+        item: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         cur = self._conn.execute(
             """
@@ -636,6 +665,25 @@ class TrackerService:
             """,
             (rule["id"], rule["kind"], target_id, target_name, event_type, message, ts, lat, lon),
         )
+        telemetry: Dict[str, Any] = {}
+        if item:
+            for k in (
+                "callsign",
+                "alt_ft",
+                "speed_kt",
+                "heading_deg",
+                "vrate_fpm",
+                "dist_nm",
+                "squawk",
+                "status_text",
+                "shiptype_text",
+                "destination",
+                "imo",
+                "length_m",
+                "beam_m",
+            ):
+                if item.get(k) is not None:
+                    telemetry[k] = item[k]
         return {
             "id": int(cur.lastrowid),
             "rule_id": rule["id"],
@@ -649,36 +697,263 @@ class TrackerService:
             "lon": lon,
             "acknowledged": False,
             "webhook_url": str(rule.get("webhook_url") or "").strip(),
+            "telemetry": telemetry,
+        }
+
+    @staticmethod
+    def _format_webhook_content(
+        ev: Dict[str, Any],
+        enrichment: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        kind = str(ev.get("kind") or "adsb").lower()
+        is_adsb = kind == "adsb"
+        target_id = str(ev.get("target_id") or "").strip()
+        target_name = str(ev.get("target_name") or target_id).strip()
+        event_type = str(ev.get("event_type") or "appeared")
+        tel = ev.get("telemetry") if isinstance(ev.get("telemetry"), dict) else {}
+        enr = enrichment if isinstance(enrichment, dict) else {}
+
+        event_badges = {
+            "appeared": ("✈️", "Detected") if is_adsb else ("🚢", "Detected"),
+            "started_moving": ("🛫", "Started Moving") if is_adsb else ("⛵", "Started Moving"),
+            "stopped_moving": ("🛬", "Stopped") if is_adsb else ("⚓", "Stopped"),
+            "alt_below": ("📉", "Altitude Alert"),
+            "alt_above": ("📈", "Altitude Alert"),
+            "speed_below": ("🐢", "Speed Alert"),
+            "speed_above": ("⚡", "Speed Alert"),
+            "near_receiver": ("📍", "Entered Range"),
+        }
+        icon, badge = event_badges.get(event_type, ("✈️" if is_adsb else "🚢", "Alert"))
+
+        # Time in Hong Kong Time (UTC+8)
+        ts_val = _to_float(ev.get("ts")) or time.time()
+        hkt_str = datetime.fromtimestamp(ts_val, tz=HKT_TZ).strftime("%H:%M:%S HKT")
+
+        # Identity details
+        identity_parts: List[str] = []
+        if is_adsb:
+            operator = enr.get("operator")
+            ac_type = enr.get("aircraft_type") or enr.get("icao_type")
+            reg = enr.get("registration")
+            country = enr.get("country")
+            route = enr.get("route")
+            if operator:
+                identity_parts.append(str(operator))
+            if ac_type:
+                identity_parts.append(f"{ac_type} ({reg})" if reg else str(ac_type))
+            elif reg:
+                identity_parts.append(str(reg))
+            if country:
+                identity_parts.append(str(country))
+            if route:
+                identity_parts.append(f"Route {route}")
+            if not identity_parts or target_name.upper() != target_id.upper():
+                identity_parts.append(f"ICAO {target_id}")
+        else:
+            flag = enr.get("flag_country")
+            stype = tel.get("shiptype_text") or enr.get("station_type")
+            imo = tel.get("imo") or enr.get("imo")
+            length_m = tel.get("length_m")
+            beam_m = tel.get("beam_m")
+            if flag:
+                identity_parts.append(str(flag))
+            if stype:
+                identity_parts.append(str(stype))
+            identity_parts.append(f"MMSI {target_id}")
+            if imo:
+                identity_parts.append(f"IMO {imo}")
+            if length_m and beam_m:
+                identity_parts.append(f"{int(round(length_m))}m × {int(round(beam_m))}m")
+
+        # Live telemetry details
+        telem_parts: List[str] = []
+        if is_adsb:
+            if tel.get("alt_ft") is not None:
+                telem_parts.append(f"Alt {int(round(float(tel['alt_ft']))):,} ft")
+            if tel.get("speed_kt") is not None:
+                telem_parts.append(f"{int(round(float(tel['speed_kt'])))} kt")
+            if tel.get("heading_deg") is not None:
+                telem_parts.append(f"HDG {int(round(float(tel['heading_deg']))):03d}°")
+            if tel.get("dist_nm") is not None:
+                telem_parts.append(f"{float(tel['dist_nm']):.1f} nm")
+            if tel.get("squawk"):
+                telem_parts.append(f"Squawk {tel['squawk']}")
+        else:
+            if tel.get("speed_kt") is not None:
+                telem_parts.append(f"{float(tel['speed_kt']):.1f} kt")
+            if tel.get("heading_deg") is not None:
+                telem_parts.append(f"HDG {int(round(float(tel['heading_deg']))):03d}°")
+            if tel.get("dist_nm") is not None:
+                telem_parts.append(f"{float(tel['dist_nm']):.1f} nm")
+            if tel.get("destination"):
+                telem_parts.append(f"Dest: {tel['destination']}")
+            if tel.get("status_text"):
+                telem_parts.append(str(tel["status_text"]))
+
+        lat = _to_float(ev.get("lat"))
+        lon = _to_float(ev.get("lon"))
+        pos_str = f"{lat:.5f}, {lon:.5f}" if (lat is not None and lon is not None) else None
+
+        # External links
+        links: List[Tuple[str, str]] = [("HK SDR Live", LIVE_HUB_URL)]
+        if is_adsb:
+            links.append(("ADS-B Exchange", f"https://globe.adsbexchange.com/?icao={quote(target_id.lower())}"))
+            links.append(("Planespotters", f"https://www.planespotters.net/hex/{quote(target_id)}"))
+        else:
+            imo = tel.get("imo") or enr.get("imo")
+            vf_url = (
+                f"https://www.vesselfinder.com/vessels/details/{imo}"
+                if imo
+                else f"https://www.vesselfinder.com/vessels?name={quote(target_id)}"
+            )
+            links.append(("VesselFinder", vf_url))
+            links.append(("MarineTraffic", f"https://www.marinetraffic.com/en/ais/details/ships/mmsi:{quote(target_id)}"))
+        if lat is not None and lon is not None:
+            links.append(("Map", f"https://www.openstreetmap.org/?mlat={lat:.5f}&mlon={lon:.5f}#map=12/{lat:.5f}/{lon:.5f}"))
+
+        photo_url = enr.get("photo_url")
+        photo_credit = enr.get("photo_credit")
+        photo_link = enr.get("photo_link") or photo_url
+
+        title = f"{icon} {target_name} · {badge}"
+        username = "HK SDR · ADS-B" if is_adsb else "HK SDR · Marine AIS"
+
+        # Plain-text / Markdown fallback
+        text_lines = [f"**{title}**"]
+        if event_type != "appeared" and ev.get("message"):
+            text_lines.append(str(ev["message"]))
+        if identity_parts:
+            text_lines.append(" · ".join(identity_parts))
+        if telem_parts:
+            text_lines.append(" · ".join(telem_parts))
+        meta_line = f"📍 {pos_str} · 🕒 {hkt_str}" if pos_str else f"🕒 {hkt_str}"
+        text_lines.append(meta_line)
+        text_lines.append(" · ".join(f"[{lbl}]({href})" for lbl, href in links))
+        if photo_url:
+            credit_txt = f" (© {photo_credit})" if photo_credit else ""
+            text_lines.append(f"📷 Photo{credit_txt}: {photo_url}")
+        plain_text = "\n".join(text_lines)
+
+        # Matrix-safe HTML (Hookshot renders this as formatted_body)
+        esc = html.escape
+        html_parts = [f"<h4>{esc(title)}</h4>"]
+        if event_type != "appeared" and ev.get("message"):
+            html_parts.append(f"<p>{esc(str(ev['message']))}</p>")
+        if identity_parts:
+            html_parts.append(f"<p><b>{' · '.join(esc(p) for p in identity_parts)}</b></p>")
+        if telem_parts:
+            html_parts.append(f"<p><code>{' · '.join(esc(p) for p in telem_parts)}</code></p>")
+        if pos_str:
+            html_parts.append(f"<p>📍 <code>{esc(pos_str)}</code> · 🕒 {esc(hkt_str)}</p>")
+        else:
+            html_parts.append(f"<p>🕒 {esc(hkt_str)}</p>")
+        links_html = " · ".join(f'<a href="{esc(href, quote=True)}">{esc(lbl)}</a>' for lbl, href in links)
+        html_parts.append(f"<p>{links_html}</p>")
+        if photo_url:
+            img_tag = (
+                f'<a href="{esc(str(photo_link), quote=True)}">'
+                f'<img src="{esc(str(photo_url), quote=True)}" alt="{esc(target_name)}" width="360" />'
+                f"</a>"
+            )
+            credit_html = (
+                f'<br/><sub>📷 <a href="{esc(str(photo_link), quote=True)}">{esc(str(photo_credit))}</a></sub>'
+                if photo_credit
+                else f'<br/><sub>📷 <a href="{esc(str(photo_link), quote=True)}">View photo</a></sub>'
+            )
+            html_parts.append(f"<p>{img_tag}{credit_html}</p>")
+
+        # Discord embed fields
+        discord_fields: List[Dict[str, Any]] = []
+        if identity_parts:
+            discord_fields.append({"name": "Identity", "value": " · ".join(identity_parts), "inline": False})
+        if telem_parts:
+            discord_fields.append({"name": "Telemetry", "value": " · ".join(telem_parts), "inline": False})
+        if pos_str:
+            discord_fields.append({"name": "Position", "value": pos_str, "inline": True})
+        discord_fields.append({"name": "Links", "value": " · ".join(f"[{lbl}]({href})" for lbl, href in links), "inline": False})
+
+        embed: Dict[str, Any] = {
+            "title": title,
+            "description": str(ev.get("message") or ""),
+            "color": 0x38A3B8 if not is_adsb else 0x4CC38A,
+            "fields": discord_fields,
+            "footer": {"text": f"{username} · {hkt_str}"},
+        }
+        if photo_url:
+            embed["image"] = {"url": str(photo_url)}
+
+        return {
+            "username": username,
+            "title": title,
+            "text": plain_text,
+            "html": "".join(html_parts),
+            "photo_url": photo_url,
+            "discord_embed": embed,
         }
 
     async def fire_webhooks(self, events: List[Dict[str, Any]]) -> None:
-        """Send optional outbound notifications (Discord / ntfy / generic webhook) for triggered alerts."""
+        """Send optional outbound notifications (Matrix Hookshot / Discord / ntfy / generic webhook)."""
         deliverable = [e for e in events if e.get("webhook_url")]
         if not deliverable:
             return
-        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0)) as client:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(6.0)) as client:
             for ev in deliverable:
                 url = str(ev["webhook_url"])
                 try:
+                    # Enrich with aircraft/vessel metadata + photo (cached, bounded timeout)
+                    enrichment: Optional[Dict[str, Any]] = None
+                    tel = ev.get("telemetry") if isinstance(ev.get("telemetry"), dict) else {}
+                    try:
+                        if ev.get("kind") == "adsb":
+                            enrichment = await asyncio.wait_for(
+                                enrich_aircraft(str(ev.get("target_id") or ""), tel.get("callsign")),
+                                timeout=4.0,
+                            )
+                        elif ev.get("kind") == "ais":
+                            enrichment = await asyncio.wait_for(
+                                enrich_vessel(
+                                    str(ev.get("target_id") or ""),
+                                    str(ev.get("target_name") or ""),
+                                    tel.get("imo"),
+                                ),
+                                timeout=4.0,
+                            )
+                    except Exception:
+                        enrichment = None
+
+                    fmt = self._format_webhook_content(ev, enrichment)
+
                     if "discord.com/api/webhooks" in url or "discordapp.com/api/webhooks" in url:
-                        await client.post(url, json={"content": f"[HK SDR {ev['kind'].upper()}] {ev['message']}"})
-                    elif "ntfy.sh" in url:
-                        await client.post(
-                            url,
-                            content=str(ev["message"]).encode("utf-8"),
-                            headers={"Title": f"HK SDR {ev['kind'].upper()} Alert"},
-                        )
-                    elif "/hookshot/" in url:
                         await client.post(
                             url,
                             json={
-                                "text": f"[HK SDR {ev['kind'].upper()}] {ev['message']}",
-                                "username": f"HK SDR {ev['kind'].upper()}",
+                                "username": fmt["username"],
+                                "embeds": [fmt["discord_embed"]],
+                            },
+                        )
+                    elif "ntfy.sh" in url:
+                        headers = {"Title": fmt["title"]}
+                        if fmt["photo_url"]:
+                            headers["Attach"] = str(fmt["photo_url"])
+                        await client.post(
+                            url,
+                            content=fmt["text"].encode("utf-8"),
+                            headers=headers,
+                        )
+                    elif "/hookshot/" in url or "/webhook/" in url:
+                        await client.post(
+                            url,
+                            json={
+                                "username": fmt["username"],
+                                "text": fmt["text"],
+                                "html": fmt["html"],
                             },
                         )
                     else:
-                        payload = {k: v for k, v in ev.items() if k != "webhook_url"}
-                        payload.setdefault("text", f"[HK SDR {ev['kind'].upper()}] {ev['message']}")
+                        payload = {k: v for k, v in ev.items() if k not in ("webhook_url", "telemetry")}
+                        payload["username"] = fmt["username"]
+                        payload["text"] = fmt["text"]
+                        payload["html"] = fmt["html"]
                         await client.post(url, json=payload)
                 except Exception:
                     pass
