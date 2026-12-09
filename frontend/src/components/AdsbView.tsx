@@ -212,12 +212,64 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
     aircraftLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
+    const mapEl = mapElRef.current;
+    let lastDragEnd = 0;
+    let didDrag = false;
+    let downPt: { x: number; y: number } | null = null;
+
+    const clearSelection = () => {
+      setSelectedHex(null);
+      setPlaybackPlaying(false);
+      setPlaybackTrack(null);
+    };
+
+    map.on('dragstart', () => {
+      didDrag = true;
+    });
+    map.on('dragend', () => {
+      lastDragEnd = Date.now();
+    });
+    map.on('click', () => {
+      if (Date.now() - lastDragEnd < 150) return;
+      clearSelection();
+    });
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) {
+        downPt = null;
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.leaflet-marker-icon, .leaflet-control, .leaflet-popup, button, a')) {
+        downPt = null;
+        return;
+      }
+      didDrag = false;
+      downPt = { x: e.clientX, y: e.clientY };
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!downPt || e.button !== 0) {
+        downPt = null;
+        return;
+      }
+      const dist = Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y);
+      downPt = null;
+      if (didDrag || dist > 6 || Date.now() - lastDragEnd < 150) return;
+      clearSelection();
+    };
+
+    mapEl.addEventListener('pointerdown', onPointerDown);
+    mapEl.addEventListener('pointerup', onPointerUp);
+
     const ro = new ResizeObserver(() => {
       map.invalidateSize();
     });
-    ro.observe(mapElRef.current);
+    ro.observe(mapEl);
 
     return () => {
+      mapEl.removeEventListener('pointerdown', onPointerDown);
+      mapEl.removeEventListener('pointerup', onPointerUp);
       ro.disconnect();
       map.remove();
       mapRef.current = null;
@@ -336,7 +388,10 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           offset: [0, -10],
           className: 'hk-marker-tooltip',
         });
-        marker.on('click', () => setSelectedHex(ac.hex));
+        marker.on('click', (e) => {
+          L.DomEvent.stopPropagation(e);
+          setSelectedHex(ac.hex);
+        });
         marker.addTo(acLayer);
       }
     });
@@ -357,7 +412,8 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
             className: 'hk-marker-tooltip',
           }
         );
-        marker.on('click', () => {
+        marker.on('click', (e) => {
+          L.DomEvent.stopPropagation(e);
           void handlePlayTrack(tr.target_id, 24);
         });
         marker.addTo(acLayer);

@@ -222,12 +222,64 @@ export const AisView: React.FC<AisViewProps> = ({
     vesselLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
+    const mapEl = mapElRef.current;
+    let lastDragEnd = 0;
+    let didDrag = false;
+    let downPt: { x: number; y: number } | null = null;
+
+    const clearSelection = () => {
+      setSelectedMmsi(null);
+      setPlaybackPlaying(false);
+      setPlaybackTrack(null);
+    };
+
+    map.on('dragstart', () => {
+      didDrag = true;
+    });
+    map.on('dragend', () => {
+      lastDragEnd = Date.now();
+    });
+    map.on('click', () => {
+      if (Date.now() - lastDragEnd < 150) return;
+      clearSelection();
+    });
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.button !== 0) {
+        downPt = null;
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target?.closest('.leaflet-marker-icon, .leaflet-control, .leaflet-popup, button, a')) {
+        downPt = null;
+        return;
+      }
+      didDrag = false;
+      downPt = { x: e.clientX, y: e.clientY };
+    };
+
+    const onPointerUp = (e: PointerEvent) => {
+      if (!downPt || e.button !== 0) {
+        downPt = null;
+        return;
+      }
+      const dist = Math.hypot(e.clientX - downPt.x, e.clientY - downPt.y);
+      downPt = null;
+      if (didDrag || dist > 6 || Date.now() - lastDragEnd < 150) return;
+      clearSelection();
+    };
+
+    mapEl.addEventListener('pointerdown', onPointerDown);
+    mapEl.addEventListener('pointerup', onPointerUp);
+
     const ro = new ResizeObserver(() => {
       map.invalidateSize();
     });
-    ro.observe(mapElRef.current);
+    ro.observe(mapEl);
 
     return () => {
+      mapEl.removeEventListener('pointerdown', onPointerDown);
+      mapEl.removeEventListener('pointerup', onPointerUp);
       ro.disconnect();
       map.remove();
       mapRef.current = null;
@@ -316,7 +368,10 @@ export const AisView: React.FC<AisViewProps> = ({
           offset: [0, -10],
           className: 'hk-marker-tooltip',
         });
-        marker.on('click', () => setSelectedMmsi(v.mmsi));
+        marker.on('click', (e) => {
+          L.DomEvent.stopPropagation(e);
+          setSelectedMmsi(v.mmsi);
+        });
         marker.addTo(vLayer);
       }
     });
@@ -360,7 +415,8 @@ export const AisView: React.FC<AisViewProps> = ({
             className: 'hk-marker-tooltip',
           }
         );
-        marker.on('click', () => {
+        marker.on('click', (e) => {
+          L.DomEvent.stopPropagation(e);
           void handlePlayTrack(tr.target_id, 24);
         });
         marker.addTo(vLayer);
@@ -703,11 +759,50 @@ export const AisView: React.FC<AisViewProps> = ({
                 )}
               </>
             ) : (
-              <div className="flex flex-col items-center gap-1.5 text-[#85858b]">
+              <div className="flex flex-col items-center gap-1.5 text-[#85858b] px-3 text-center">
                 <Ship className="w-6 h-6 stroke-[1.5]" />
                 <span className="text-[11px]">
-                  {enrichLoading ? 'Searching Wikimedia Commons...' : 'No vessel photo indexed'}
+                  {enrichLoading ? 'Looking up vessel photo...' : 'No free photo indexed'}
                 </span>
+                {!enrichLoading && (
+                  <div className="flex items-center gap-1.5 mt-0.5">
+                    <a
+                      href={
+                        selectedVessel.imo || enrichment?.imo
+                          ? `https://www.vesselfinder.com/vessels/details/${selectedVessel.imo || enrichment?.imo}`
+                          : `https://www.vesselfinder.com/vessels?name=${encodeURIComponent(selectedVessel.mmsi)}`
+                      }
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2 py-0.5 rounded-[4px] bg-[#1b1b1e] hover:bg-[#27272b] border border-[#ededed]/[0.08] text-[10px] text-[#a1a1a6] hover:text-[#ededed] flex items-center gap-1"
+                    >
+                      <span>VesselFinder</span>
+                      <ExternalLink className="w-2.5 h-2.5 stroke-[1.5]" />
+                    </a>
+                    <a
+                      href={`https://www.marinetraffic.com/en/ais/details/ships/mmsi:${encodeURIComponent(selectedVessel.mmsi)}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2 py-0.5 rounded-[4px] bg-[#1b1b1e] hover:bg-[#27272b] border border-[#ededed]/[0.08] text-[10px] text-[#a1a1a6] hover:text-[#ededed] flex items-center gap-1"
+                    >
+                      <span>MarineTraffic</span>
+                      <ExternalLink className="w-2.5 h-2.5 stroke-[1.5]" />
+                    </a>
+                    <a
+                      href={
+                        selectedVessel.imo || enrichment?.imo
+                          ? `https://www.shipspotting.com/photos/gallery?imo=${selectedVessel.imo || enrichment?.imo}`
+                          : `https://www.shipspotting.com/photos/gallery?mmsi=${encodeURIComponent(selectedVessel.mmsi)}`
+                      }
+                      target="_blank"
+                      rel="noreferrer"
+                      className="px-2 py-0.5 rounded-[4px] bg-[#1b1b1e] hover:bg-[#27272b] border border-[#ededed]/[0.08] text-[10px] text-[#a1a1a6] hover:text-[#ededed] flex items-center gap-1"
+                    >
+                      <span>ShipSpotting</span>
+                      <ExternalLink className="w-2.5 h-2.5 stroke-[1.5]" />
+                    </a>
+                  </div>
+                )}
               </div>
             )}
 
@@ -735,7 +830,9 @@ export const AisView: React.FC<AisViewProps> = ({
             </div>
             <div className="text-[12px] font-mono-num text-[#85858b] mt-0.5 truncate">
               MMSI {selectedVessel.mmsi}
-              {selectedVessel.imo ? ` · IMO ${selectedVessel.imo}` : ''}
+              {selectedVessel.imo || enrichment?.imo
+                ? ` · IMO ${selectedVessel.imo || enrichment?.imo}`
+                : ''}
               {selectedVessel.channel ? ` · Ch ${selectedVessel.channel}` : ''}
             </div>
             {(selectedVessel.length_m || selectedVessel.draught_m) && (

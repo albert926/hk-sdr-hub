@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import os
 import re
 from collections import OrderedDict
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 import httpx
 
@@ -258,6 +261,308 @@ async def enrich_aircraft(icao_hex: str, callsign: Optional[str] = None) -> Dict
     return result
 
 
+_NON_PHOTO_HINTS = (
+    "logo",
+    "flag",
+    "icon",
+    "map",
+    "diagram",
+    "plan",
+    "crest",
+    "coat of arms",
+    "badge",
+    "emblem",
+    "stamp",
+    "chart",
+    "silhouette",
+    "route",
+    "schema",
+    "blueprint",
+)
+
+_MARITIME_HINTS = (
+    "ship",
+    "vessel",
+    "ferry",
+    "tug",
+    "boat",
+    "yacht",
+    "catamaran",
+    "tanker",
+    "cargo",
+    "container",
+    "bulk",
+    "barge",
+    "cutter",
+    "launch",
+    "trawler",
+    "cruise",
+    "harbour",
+    "harbor",
+    "port",
+    "marine",
+    "maritime",
+    "imo",
+    "mmsi",
+    "star ferry",
+    "turbojet",
+    "sun ferry",
+)
+
+
+def _clean_html(text: str) -> str:
+    return re.sub(r"<[^>]+>", "", text or "").strip()
+
+
+def _pick_best_commons_image(
+    pages: Any,
+    required_token: Optional[str] = None,
+    require_maritime_context: bool = False,
+) -> Optional[Dict[str, str]]:
+    """Select the best ship photograph from Wikimedia Commons API pages."""
+    if not isinstance(pages, dict):
+        return None
+
+    best: Optional[Tuple[int, Dict[str, str]]] = None
+    req_low = required_token.lower().strip() if required_token else ""
+
+    for page in pages.values():
+        if not isinstance(page, dict):
+            continue
+        title = str(page.get("title") or "")
+        title_low = title.lower()
+        if any(bad in title_low for bad in _NON_PHOTO_HINTS):
+            continue
+
+        infos = page.get("imageinfo") or []
+        if not infos or not isinstance(infos[0], dict):
+            continue
+        info = infos[0]
+        mime = str(info.get("mime", "")).lower()
+        if mime not in ("image/jpeg", "image/png", "image/webp"):
+            continue
+
+        photo_url = info.get("thumburl") or info.get("url")
+        if not photo_url:
+            continue
+
+        ext = info.get("extmetadata") or {}
+        desc = _clean_html((ext.get("ImageDescription") or {}).get("value") or "")
+        cats = _clean_html((ext.get("Categories") or {}).get("value") or "")
+        haystack = f"{title_low} {desc.lower()} {cats.lower()}"
+
+        if req_low and req_low not in haystack:
+            continue
+        if require_maritime_context and not any(h in haystack for h in _MARITIME_HINTS):
+            continue
+
+        width = int(info.get("width") or 0)
+        height = int(info.get("height") or 0)
+        score = 0
+        if mime == "image/jpeg":
+            score += 30
+        if width >= 400 and height >= 250:
+            score += 25
+        if width >= height:
+            score += 20
+        if req_low and req_low in title_low:
+            score += 25
+        if any(h in title_low for h in _MARITIME_HINTS):
+            score += 10
+
+        artist = _clean_html((ext.get("Artist") or {}).get("value") or "") or "Wikimedia Commons"
+        candidate = {
+            "photo_url": str(photo_url),
+            "photo_credit": artist[:60],
+            "photo_link": str(info.get("descriptionurl") or ""),
+        }
+        if best is None or score > best[0]:
+            best = (score, candidate)
+
+    return best[1] if best else None
+
+
+async def _fetch_marinesia_profile(
+    client: httpx.AsyncClient, mmsi_s: str
+) -> Optional[Dict[str, Any]]:
+    """Optional free-tier Marinesia MMSI profile lookup when MARINESIA_API_KEY is configured."""
+    api_key = os.getenv("MARINESIA_API_KEY", "").strip()
+    if not api_key or not mmsi_s.isdigit():
+        return None
+    data = await _fetch_json(
+        client,
+        f"https://api.marinesia.com/api/v1/vessel/{int(mmsi_s)}/profile",
+        params={"key": api_key},
+    )
+    if not isinstance(data, dict) or data.get("error"):
+        return None
+    payload = data.get("data")
+    return payload if isinstance(payload, dict) else None
+
+
+async def _query_wikidata_vessel(
+    client: httpx.AsyncClient, mmsi_s: str, imo: Optional[int]
+) -> Dict[str, Optional[str]]:
+    """Query Wikidata SPARQL by MMSI (P587) and/or IMO (P458) for image (P18), Commons category (P373), and IMO."""
+    clauses: List[str] = []
+    if mmsi_s.isdigit():
+        clauses.append(f'{{ ?ship wdt:P587 "{mmsi_s}". }}')
+        trimmed = mmsi_s.lstrip("0")
+        if trimmed and trimmed != mmsi_s:
+            clauses.append(f'{{ ?ship wdt:P587 "{trimmed}". }}')
+    if imo and imo > 0:
+        clauses.append(f'{{ ?ship wdt:P458 "{imo}". }}')
+    if not clauses:
+        return {}
+
+    union_block = " UNION ".join(clauses)
+    sparql = (
+        "SELECT ?ship ?image ?commonsCat ?imoVal WHERE { "
+        f"{union_block} "
+        "OPTIONAL { ?ship wdt:P18 ?image. } "
+        "OPTIONAL { ?ship wdt:P373 ?commonsCat. } "
+        "OPTIONAL { ?ship wdt:P458 ?imoVal. } "
+        "} LIMIT 5"
+    )
+    try:
+        resp = await client.get(
+            "https://query.wikidata.org/sparql",
+            params={"query": sparql, "format": "json"},
+            headers={
+                "User-Agent": USER_AGENT,
+                "Accept": "application/sparql-results+json",
+            },
+        )
+        if resp.status_code != 200:
+            return {}
+        bindings = (resp.json().get("results") or {}).get("bindings") or []
+    except Exception:
+        return {}
+
+    out: Dict[str, Optional[str]] = {
+        "image_file": None,
+        "commons_cat": None,
+        "imo": None,
+        "entity_url": None,
+    }
+    for row in bindings:
+        if not isinstance(row, dict):
+            continue
+        if not out["entity_url"] and row.get("ship", {}).get("value"):
+            out["entity_url"] = str(row["ship"]["value"])
+        if not out["imo"] and row.get("imoVal", {}).get("value"):
+            raw_imo = str(row["imoVal"]["value"]).strip()
+            if raw_imo.isdigit():
+                out["imo"] = raw_imo
+        if not out["commons_cat"] and row.get("commonsCat", {}).get("value"):
+            out["commons_cat"] = str(row["commonsCat"]["value"]).strip()
+        if not out["image_file"] and row.get("image", {}).get("value"):
+            img_url = str(row["image"]["value"])
+            if "/Special:FilePath/" in img_url:
+                out["image_file"] = unquote(img_url.split("/Special:FilePath/", 1)[1])
+            elif img_url.startswith("http"):
+                out["image_file"] = img_url
+    return out
+
+
+async def _fetch_commons_file(
+    client: httpx.AsyncClient, filename: str
+) -> Optional[Dict[str, str]]:
+    """Resolve a Wikimedia Commons filename to a 640px thumbnail + attribution."""
+    if not filename:
+        return None
+    if filename.startswith("http"):
+        return {
+            "photo_url": filename,
+            "photo_credit": "Wikimedia Commons",
+            "photo_link": filename,
+        }
+    title = filename if filename.startswith("File:") else f"File:{filename}"
+    data = await _fetch_json(
+        client,
+        "https://commons.wikimedia.org/w/api.php",
+        params={
+            "action": "query",
+            "titles": title,
+            "prop": "imageinfo",
+            "iiprop": "url|mime|size|extmetadata",
+            "iiurlwidth": "640",
+            "format": "json",
+        },
+    )
+    return _pick_best_commons_image((data or {}).get("query", {}).get("pages"))
+
+
+async def _fetch_commons_category_photo(
+    client: httpx.AsyncClient, category_name: str
+) -> Optional[Dict[str, str]]:
+    """Fetch the best vessel photograph from a Wikimedia Commons category (e.g. 'IMO 9417141')."""
+    if not category_name:
+        return None
+    cat_title = category_name if category_name.startswith("Category:") else f"Category:{category_name}"
+    data = await _fetch_json(
+        client,
+        "https://commons.wikimedia.org/w/api.php",
+        params={
+            "action": "query",
+            "generator": "categorymembers",
+            "gcmtitle": cat_title,
+            "gcmtype": "file",
+            "gcmlimit": "8",
+            "prop": "imageinfo",
+            "iiprop": "url|mime|size|extmetadata",
+            "iiurlwidth": "640",
+            "format": "json",
+        },
+    )
+    return _pick_best_commons_image((data or {}).get("query", {}).get("pages"))
+
+
+async def _fetch_flickr_public_photo(
+    client: httpx.AsyncClient, tag: str
+) -> Optional[Dict[str, str]]:
+    """Query Flickr's free unauthenticated public tag feed (e.g. tags=imo9417141 or mmsi477123456)."""
+    if not tag:
+        return None
+    try:
+        resp = await client.get(
+            "https://www.flickr.com/services/feeds/photos_public.gne",
+            params={"tags": tag, "format": "json", "nojsoncallback": "1"},
+            headers={"User-Agent": USER_AGENT},
+        )
+        if resp.status_code != 200:
+            return None
+        # Flickr public JSON feed occasionally emits invalid \' escapes
+        raw = resp.text.replace("\\'", "'")
+        data = json.loads(raw)
+    except Exception:
+        return None
+
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list) or not items:
+        return None
+
+    for item in items[:5]:
+        if not isinstance(item, dict):
+            continue
+        media = item.get("media") or {}
+        img_url = str(media.get("m") or "").strip()
+        if not img_url:
+            continue
+        # Upgrade _m.jpg (240px) to _z.jpg (640px) for crisp card display
+        if img_url.endswith("_m.jpg"):
+            img_url = img_url[:-6] + "_z.jpg"
+        author_raw = str(item.get("author") or "").strip()
+        m_auth = re.search(r'\("([^"]+)"\)', author_raw)
+        author = (m_auth.group(1) if m_auth else author_raw) or "Flickr"
+        return {
+            "photo_url": img_url,
+            "photo_credit": author[:60],
+            "photo_link": str(item.get("link") or ""),
+        }
+    return None
+
+
 async def enrich_vessel(
     mmsi: str,
     shipname: Optional[str] = None,
@@ -271,9 +576,10 @@ async def enrich_vessel(
         return _vessel_cache[cache_key]
 
     flag_country, station_type = decode_mmsi_info(mmsi_s)
+    resolved_imo: Optional[int] = imo if (imo and imo > 0) else None
     result: Dict[str, Any] = {
         "mmsi": mmsi_s,
-        "imo": imo if (imo and imo > 0) else None,
+        "imo": resolved_imo,
         "flag_country": flag_country,
         "station_type": station_type,
         "photo_url": None,
@@ -282,15 +588,90 @@ async def enrich_vessel(
         "source": "itu_mid",
     }
 
-    search_terms = []
-    if imo and imo > 0:
-        search_terms.append(f'"IMO {imo}"')
-    if len(name_clean) >= 3 and not name_clean.isdigit():
-        search_terms.append(f'"{name_clean}" ship')
+    def _apply_photo(photo: Dict[str, str], source: str) -> None:
+        result["photo_url"] = photo["photo_url"]
+        result["photo_credit"] = photo.get("photo_credit")
+        result["photo_link"] = photo.get("photo_link") or None
+        result["source"] = source
 
-    if search_terms:
-        async with httpx.AsyncClient(timeout=4.0, follow_redirects=True) as client:
-            for query in search_terms:
+    async with httpx.AsyncClient(timeout=5.0, follow_redirects=True) as client:
+        # Stage 0: Optional free-tier Marinesia profile (MMSI -> IMO + image) if key is configured
+        marinesia = await _fetch_marinesia_profile(client, mmsi_s)
+        if marinesia:
+            if not resolved_imo and str(marinesia.get("imo") or "").isdigit():
+                m_imo = int(marinesia["imo"])
+                if m_imo > 0:
+                    resolved_imo = m_imo
+                    result["imo"] = resolved_imo
+            if not name_clean and marinesia.get("name"):
+                name_clean = re.sub(r"[^A-Za-z0-9 \-]", "", str(marinesia["name"])).strip()
+            m_img = str(marinesia.get("image") or "").strip()
+            if m_img.startswith(("http://", "https://")):
+                _apply_photo(
+                    {
+                        "photo_url": m_img,
+                        "photo_credit": "Marinesia",
+                        "photo_link": f"https://www.vesselfinder.com/vessels?name={mmsi_s}",
+                    },
+                    "marinesia",
+                )
+
+        # Stage 1: Wikidata SPARQL lookup by MMSI (P587) / IMO (P458)
+        wd_commons_cat: Optional[str] = None
+        if not result["photo_url"]:
+            wd = await _query_wikidata_vessel(client, mmsi_s, resolved_imo)
+            if not resolved_imo and wd.get("imo") and wd["imo"].isdigit():
+                resolved_imo = int(wd["imo"])
+                result["imo"] = resolved_imo
+            wd_commons_cat = wd.get("commons_cat")
+            if wd.get("image_file"):
+                photo = await _fetch_commons_file(client, wd["image_file"])
+                if photo:
+                    _apply_photo(photo, "wikidata")
+
+        # Stage 2: Wikimedia Commons direct category lookup (Category:IMO <imo> & Wikidata P373)
+        if not result["photo_url"]:
+            categories: List[str] = []
+            if resolved_imo and resolved_imo > 0:
+                categories.append(f"IMO {resolved_imo}")
+            if wd_commons_cat and wd_commons_cat not in categories:
+                categories.append(wd_commons_cat)
+            for cat in categories:
+                photo = await _fetch_commons_category_photo(client, cat)
+                if photo:
+                    _apply_photo(photo, "wikimedia_category")
+                    break
+
+        # Stage 3: Flickr free public tag feed by imo<num> / mmsi<num>
+        if not result["photo_url"]:
+            flickr_tags: List[str] = []
+            if resolved_imo and resolved_imo > 0:
+                flickr_tags.append(f"imo{resolved_imo}")
+            if mmsi_s.isdigit():
+                flickr_tags.append(f"mmsi{mmsi_s}")
+            for tag in flickr_tags:
+                photo = await _fetch_flickr_public_photo(client, tag)
+                if photo:
+                    _apply_photo(photo, "flickr")
+                    break
+
+        # Stage 4: Wikimedia Commons search (MMSI, unquoted IMO, and maritime-filtered vessel name)
+        if not result["photo_url"]:
+            search_specs: List[Tuple[str, Optional[str], bool]] = []
+            if mmsi_s.isdigit():
+                search_specs.append((f"MMSI {mmsi_s}", mmsi_s, False))
+            if resolved_imo and resolved_imo > 0:
+                search_specs.append((f"IMO {resolved_imo}", str(resolved_imo), False))
+            if len(name_clean) >= 4 and not name_clean.isdigit():
+                search_specs.append(
+                    (
+                        f'"{name_clean}" (ship OR ferry OR vessel OR tug OR boat OR catamaran)',
+                        name_clean,
+                        True,
+                    )
+                )
+
+            for query, req_token, req_maritime in search_specs:
                 data = await _fetch_json(
                     client,
                     "https://commons.wikimedia.org/w/api.php",
@@ -299,36 +680,20 @@ async def enrich_vessel(
                         "generator": "search",
                         "gsrsearch": query,
                         "gsrnamespace": "6",
-                        "gsrlimit": "4",
+                        "gsrlimit": "6",
                         "prop": "imageinfo",
-                        "iiprop": "url|mime|extmetadata",
+                        "iiprop": "url|mime|size|extmetadata",
                         "iiurlwidth": "640",
                         "format": "json",
                     },
                 )
-                pages = (data or {}).get("query", {}).get("pages")
-                if not isinstance(pages, dict):
-                    continue
-                for page in pages.values():
-                    infos = page.get("imageinfo") or []
-                    if not infos:
-                        continue
-                    info = infos[0]
-                    mime = str(info.get("mime", "")).lower()
-                    if mime not in ("image/jpeg", "image/png", "image/webp"):
-                        continue
-                    photo_url = info.get("thumburl") or info.get("url")
-                    if not photo_url:
-                        continue
-                    ext = info.get("extmetadata") or {}
-                    artist_html = (ext.get("Artist") or {}).get("value") or ""
-                    artist = re.sub(r"<[^>]+>", "", artist_html).strip() or "Wikimedia Commons"
-                    result["photo_url"] = photo_url
-                    result["photo_credit"] = artist[:60]
-                    result["photo_link"] = info.get("descriptionurl")
-                    result["source"] = "wikimedia"
-                    break
-                if result["photo_url"]:
+                photo = _pick_best_commons_image(
+                    (data or {}).get("query", {}).get("pages"),
+                    required_token=req_token,
+                    require_maritime_context=req_maritime,
+                )
+                if photo:
+                    _apply_photo(photo, "wikimedia")
                     break
 
     _put_cache(_vessel_cache, cache_key, result)
