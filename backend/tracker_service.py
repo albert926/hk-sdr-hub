@@ -958,6 +958,106 @@ class TrackerService:
             "points": points,
         }
 
+    def get_map_timeline(
+        self,
+        kind: str,
+        since_hours: Optional[float] = 6.0,
+        watched_only: bool = False,
+        max_targets: int = 80,
+        max_points_per_target: int = 600,
+    ) -> Dict[str, Any]:
+        """Return multi-target route points within a time window for whole-map history playback."""
+        k = _normalize_kind(kind)
+        lim = max(1, min(150, int(max_targets)))
+        cutoff = (time.time() - float(since_hours) * 3600.0) if (since_hours and since_hours > 0) else 0.0
+
+        with self._lock:
+            watched_rows = self._conn.execute(
+                "SELECT UPPER(target_id) AS tid FROM watch_rules WHERE kind = ? AND enabled = 1",
+                (k,),
+            ).fetchall()
+            watched_set = {str(r["tid"]) for r in watched_rows if r["tid"]}
+
+            target_rows = self._conn.execute(
+                "SELECT * FROM targets WHERE kind = ? AND last_seen >= ? ORDER BY last_seen DESC LIMIT ?",
+                (k, cutoff, lim * 3 if watched_only else lim),
+            ).fetchall()
+
+            selected_targets = []
+            for r in target_rows:
+                tid_u = str(r["target_id"]).upper()
+                name_u = str(r["name"] or "").upper()
+                is_watched = (tid_u in watched_set) or (bool(name_u) and name_u in watched_set)
+                if watched_only and not is_watched:
+                    continue
+                selected_targets.append((r, is_watched))
+                if len(selected_targets) >= lim:
+                    break
+
+            out_targets: List[Dict[str, Any]] = []
+            min_ts: Optional[float] = None
+            max_ts: Optional[float] = None
+            total_points = 0
+
+            for r, is_watched in selected_targets:
+                pts_rows = self._conn.execute(
+                    """
+                    SELECT ts, lat, lon, alt_ft, speed_kt, heading_deg, vrate_fpm, status_text, squawk
+                    FROM track_points
+                    WHERE kind = ? AND target_id = ? AND ts >= ?
+                    ORDER BY ts ASC, id ASC
+                    """,
+                    (k, r["target_id"], cutoff),
+                ).fetchall()
+                if not pts_rows:
+                    continue
+
+                if len(pts_rows) > max_points_per_target and max_points_per_target > 2:
+                    step = (len(pts_rows) - 1) / float(max_points_per_target - 1)
+                    sampled = [pts_rows[int(round(i * step))] for i in range(max_points_per_target)]
+                else:
+                    sampled = pts_rows
+
+                pts = [
+                    {
+                        "ts": p["ts"],
+                        "lat": p["lat"],
+                        "lon": p["lon"],
+                        "alt_ft": p["alt_ft"],
+                        "speed_kt": p["speed_kt"],
+                        "heading_deg": p["heading_deg"],
+                        "vrate_fpm": p["vrate_fpm"],
+                        "status_text": p["status_text"],
+                        "squawk": p["squawk"],
+                    }
+                    for p in sampled
+                ]
+                t_start = float(pts[0]["ts"])
+                t_end = float(pts[-1]["ts"])
+                min_ts = t_start if min_ts is None else min(min_ts, t_start)
+                max_ts = t_end if max_ts is None else max(max_ts, t_end)
+                total_points += len(pts)
+
+                out_targets.append(
+                    {
+                        "target_id": r["target_id"],
+                        "name": r["name"] or r["target_id"],
+                        "sublabel": r["sublabel"] or "",
+                        "watched": is_watched,
+                        "last_seen": r["last_seen"],
+                        "points": pts,
+                    }
+                )
+
+        return {
+            "kind": k,
+            "start_ts": min_ts or 0.0,
+            "end_ts": max_ts or 0.0,
+            "target_count": len(out_targets),
+            "total_points": total_points,
+            "targets": out_targets,
+        }
+
     def delete_track(self, kind: str, target_id: str) -> bool:
         k = _normalize_kind(kind)
         tid = target_id.strip()

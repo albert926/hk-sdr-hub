@@ -453,6 +453,12 @@ def test_tracker_service_routes_alerts_and_api(tmp_path) -> None:
         assert len(detail["points"]) == 3
         assert detail["points"][0]["ts"] <= detail["points"][1]["ts"] <= detail["points"][2]["ts"]
 
+        timeline = svc.get_map_timeline(kind="ais", since_hours=24)
+        assert timeline["target_count"] == 1
+        assert timeline["total_points"] == 3
+        assert timeline["start_ts"] <= timeline["end_ts"]
+        assert timeline["targets"][0]["target_id"] == "477123400"
+
         # Rule 2: ADS-B altitude <= 3500 ft and <= 10 nm
         svc.upsert_rule(
             {
@@ -496,5 +502,7 @@ def test_tracker_service_routes_alerts_and_api(tmp_path) -> None:
     created_id = r_post.json()["rule"]["id"]
     assert any(r["id"] == created_id for r in client.get("/api/tracker/rules?kind=ais").json()["rules"])
     assert client.get("/api/tracker/tracks?kind=ais").status_code == 200
+    assert client.get("/api/tracker/timeline/ais?since_hours=6").status_code == 200
+    assert client.get("/api/tracker/timeline/adsb?since_hours=6").status_code == 200
     assert client.get("/api/tracker/alerts?kind=ais").status_code == 200
     assert client.delete(f"/api/tracker/rules/{created_id}").json()["deleted"] is True

@@ -318,3 +318,21 @@ export interface RecordedTrackDetail {
   total_points: number;
   points: TrackPoint[];
 }
+
+export interface TimelineTarget {
+  target_id: string;
+  name: string;
+  sublabel: string;
+  watched: boolean;
+  last_seen: number;
+  points: TrackPoint[];
+}
+
+export interface MapTimelineDetail {
+  kind: TrackKind;
+  start_ts: number;
+  end_ts: number;
+  target_count: number;
+  total_points: number;
+  targets: TimelineTarget[];
+}

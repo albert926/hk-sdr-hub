@@ -4,6 +4,7 @@ import {
   FmNetwork,
   GpsSnapshot,
   HardwareStatus,
+  MapTimelineDetail,
   PresetsPayload,
   RecordedTrackDetail,
   RecordedTrackSummary,
@@ -165,6 +166,10 @@ export const api = {
   getTrackPoints: (kind: TrackKind, targetId: string, sinceHours = 24) =>
     requestJson<RecordedTrackDetail>(
       `/api/tracker/tracks/${encodeURIComponent(kind)}/${encodeURIComponent(targetId)}?since_hours=${sinceHours}`
+    ),
+  getMapTimeline: (kind: TrackKind, sinceHours = 6, watchedOnly = false, maxTargets = 80) =>
+    requestJson<MapTimelineDetail>(
+      `/api/tracker/timeline/${encodeURIComponent(kind)}?since_hours=${sinceHours}&watched_only=${watchedOnly}&max_targets=${maxTargets}`
     ),
   deleteTrack: (kind: TrackKind, targetId: string) =>
     requestJson<{ deleted: boolean }>(

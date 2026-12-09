@@ -602,6 +602,24 @@ async def get_tracker_track_points(
         raise HTTPException(status_code=400, detail=str(exc))
 
 
+@app.get("/api/tracker/timeline/{kind}")
+async def get_tracker_map_timeline(
+    kind: str,
+    since_hours: float = 6.0,
+    watched_only: bool = False,
+    max_targets: int = 80,
+) -> Dict[str, Any]:
+    try:
+        return tracker.get_map_timeline(
+            kind=kind,
+            since_hours=since_hours,
+            watched_only=watched_only,
+            max_targets=max_targets,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.delete("/api/tracker/tracks/{kind}/{target_id}")
 async def delete_tracker_track(kind: str, target_id: str) -> Dict[str, Any]:
     try:

@@ -24,8 +24,16 @@ import {
   AircraftEnrichment,
   AircraftRecord,
   HardwareStatus,
+  MapTimelineDetail,
   RecordedTrackDetail,
+  RecordedTrackSummary,
 } from '../types';
+import {
+  formatAgeShort,
+  formatLastUpdatedFromAge,
+  formatLastUpdatedFromEpoch,
+  interpolateTimelineTarget,
+} from '../trackerUtils';
 import { MapStylePicker } from './MapStylePicker';
 import { RoutePlaybackBar } from './RoutePlaybackBar';
 import { TrackerDrawerSection, WatchDraftPrefill } from './TrackerDrawerSection';
@@ -53,14 +61,22 @@ function altColor(altFt: number | null, selected: boolean): string {
   return '#7cc4d3';
 }
 
-function makePlaneIcon(track: number | null, altFt: number | null, selected: boolean): L.DivIcon {
+function makePlaneIcon(
+  track: number | null,
+  altFt: number | null,
+  selected: boolean,
+  stale = false
+): L.DivIcon {
   const angle = track ?? 0;
   const fill = altColor(altFt, selected);
   const size = selected ? 26 : 22;
   const ring = selected
     ? `<circle cx="12" cy="12" r="10.5" fill="none" stroke="#38a3b8" stroke-width="1.3" stroke-dasharray="3 2"/>`
-    : '';
-  const html = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" style="transform: rotate(${angle}deg); display:block;">
+    : stale
+      ? `<circle cx="12" cy="12" r="10" fill="none" stroke="#85858b" stroke-width="1" stroke-dasharray="2 2"/>`
+      : '';
+  const opacity = stale ? 'opacity:0.55;' : '';
+  const html = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" style="transform: rotate(${angle}deg); display:block; ${opacity}">
     ${ring}
     <path d="M12 2L14 9.2L20.5 13V15L14 13.2V18L16.5 19.8V21L12 19.8L7.5 21V19.8L10 18V13.2L3.5 15V13L10 9.2L12 2Z" fill="${fill}" stroke="#0f0f10" stroke-width="0.8"/>
   </svg>`;
@@ -100,6 +116,13 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
   const [playbackSpeed, setPlaybackSpeed] = useState(15);
   const [playbackFollow, setPlaybackFollow] = useState(true);
   const [playbackMsg, setPlaybackMsg] = useState<string | null>(null);
+  const [mapTimeline, setMapTimeline] = useState<MapTimelineDetail | null>(null);
+  const [timelineTs, setTimelineTs] = useState(0);
+  const [mapPlaying, setMapPlaying] = useState(false);
+  const [mapSpeed, setMapSpeed] = useState(30);
+  const [activeReplayCount, setActiveReplayCount] = useState(0);
+  const [lastKnownTracks, setLastKnownTracks] = useState<RecordedTrackSummary[]>([]);
+  const [showLastKnown, setShowLastKnown] = useState(true);
 
   const [selectedHex, setSelectedHex] = useState<string | null>(null);
   const [enrichment, setEnrichment] = useState<AircraftEnrichment | null>(null);
@@ -287,7 +310,11 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
     acLayer.clearLayers();
     trLayer.clearLayers();
 
+    if (mapTimeline) return;
+
+    const liveHex = new Set<string>();
     snapshot.aircraft.forEach((ac) => {
+      liveHex.add(ac.hex.toUpperCase());
       const isSelected = ac.hex === selectedHex;
       if (showTrails && ac.trail.length >= 2 && (isSelected || ac.lat !== null)) {
         L.polyline(ac.trail, {
@@ -299,11 +326,12 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
 
       if (ac.lat !== null && ac.lon !== null) {
         const marker = L.marker([ac.lat, ac.lon], {
-          icon: makePlaneIcon(ac.track_deg, ac.alt_ft, isSelected),
+          icon: makePlaneIcon(ac.track_deg, ac.alt_ft, isSelected, ac.seen_s > 45),
         });
         const label = ac.callsign || ac.hex;
         const altStr = ac.alt_ft !== null ? `${ac.alt_ft.toLocaleString()} ft` : 'Alt —';
-        marker.bindTooltip(`${label} · ${altStr}`, {
+        const updStr = formatLastUpdatedFromAge(ac.seen_s, snapshot.now);
+        marker.bindTooltip(`${label} · ${altStr} · ${updStr}`, {
           direction: 'top',
           offset: [0, -10],
           className: 'hk-marker-tooltip',
@@ -312,7 +340,48 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
         marker.addTo(acLayer);
       }
     });
-  }, [snapshot.aircraft, selectedHex, showTrails]);
+
+    if (showLastKnown) {
+      lastKnownTracks.forEach((tr) => {
+        if (liveHex.has(tr.target_id.toUpperCase())) return;
+        if (tr.last_lat === null || tr.last_lon === null) return;
+        const marker = L.marker([tr.last_lat, tr.last_lon], {
+          icon: makePlaneIcon(tr.last_heading, tr.last_alt_ft, false, true),
+        });
+        const altStr = tr.last_alt_ft !== null ? `${Math.round(tr.last_alt_ft).toLocaleString()} ft` : 'Last known';
+        marker.bindTooltip(
+          `${tr.name} · ${altStr} · Last updated ${formatLastUpdatedFromEpoch(tr.last_seen)}`,
+          {
+            direction: 'top',
+            offset: [0, -10],
+            className: 'hk-marker-tooltip',
+          }
+        );
+        marker.on('click', () => {
+          void handlePlayTrack(tr.target_id, 24);
+        });
+        marker.addTo(acLayer);
+      });
+    }
+  }, [snapshot.aircraft, snapshot.now, selectedHex, showTrails, mapTimeline, showLastKnown, lastKnownTracks]);
+
+  useEffect(() => {
+    let alive = true;
+    const pullLastKnown = () => {
+      api
+        .getRecordedTracks('adsb', false, 6, 80)
+        .then((res) => {
+          if (alive) setLastKnownTracks(res.tracks || []);
+        })
+        .catch(() => {});
+    };
+    pullLastKnown();
+    const id = window.setInterval(pullLastKnown, 20000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [trackerAlertTick]);
 
   useEffect(() => {
     api
@@ -323,11 +392,43 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       .catch(() => {});
   }, [trackerAlertTick, drawerTab]);
 
-  // Render recorded route playback polyline + animated aircraft marker
+  // Render recorded route polyline + animated aircraft marker (single-target or whole-map)
   useEffect(() => {
     const pbLayer = playbackLayerRef.current;
     if (!pbLayer) return;
     pbLayer.clearLayers();
+
+    if (mapTimeline && mapTimeline.targets.length > 0) {
+      let visible = 0;
+      mapTimeline.targets.forEach((t) => {
+        const st = interpolateTimelineTarget(t, timelineTs, 180, 600);
+        if (!st) return;
+        visible += 1;
+
+        if (st.trailCoords.length >= 2) {
+          L.polyline(st.trailCoords, {
+            color: t.watched ? '#4cc38a' : '#d99b26',
+            weight: t.watched ? 2.2 : 1.4,
+            opacity: st.isStale ? 0.35 : 0.72,
+          }).addTo(pbLayer);
+        }
+
+        L.marker([st.lat, st.lon], {
+          icon: makePlaneIcon(st.headingDeg, st.altFt, t.watched, st.isStale),
+        })
+          .bindTooltip(
+            `${t.name} · ${st.altFt !== null ? `${Math.round(st.altFt).toLocaleString()} ft` : '— ft'} · ${
+              st.isStale
+                ? `Last known ${formatAgeShort(timelineTs - st.lastPtTs)}`
+                : new Date(st.lastPtTs * 1000).toLocaleTimeString()
+            }`,
+            { direction: 'top', offset: [0, -10], className: 'hk-marker-tooltip' }
+          )
+          .addTo(pbLayer);
+      });
+      setActiveReplayCount(visible);
+      return;
+    }
 
     if (!playbackTrack || playbackTrack.points.length === 0) return;
 
@@ -358,7 +459,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       icon: makePlaneIcon(cur.heading_deg, cur.alt_ft, true),
     })
       .bindTooltip(
-        `${playbackTrack.name} · ${cur.alt_ft !== null ? `${Math.round(cur.alt_ft).toLocaleString()} ft` : '—'}`,
+        `${playbackTrack.name} · ${cur.alt_ft !== null ? `${Math.round(cur.alt_ft).toLocaleString()} ft` : '—'} · ${new Date(cur.ts * 1000).toLocaleTimeString()}`,
         { direction: 'top', offset: [0, -10], className: 'hk-marker-tooltip' }
       )
       .addTo(pbLayer);
@@ -366,10 +467,12 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
     if (playbackFollow && mapRef.current) {
       mapRef.current.panTo([cur.lat, cur.lon], { animate: false });
     }
-  }, [playbackTrack, playbackIdx, playbackFollow]);
+  }, [playbackTrack, playbackIdx, playbackFollow, mapTimeline, timelineTs]);
 
   const handlePlayTrack = async (targetId: string, sinceHours = 24) => {
     setPlaybackMsg(null);
+    setMapTimeline(null);
+    setMapPlaying(false);
     try {
       const detail = await api.getTrackPoints('adsb', targetId, sinceHours);
       if (!detail.points.length) {
@@ -386,6 +489,38 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
       }
     } catch {
       setPlaybackMsg(`Failed to load recorded route for ${targetId}`);
+      window.setTimeout(() => setPlaybackMsg(null), 4000);
+    }
+  };
+
+  const handlePlayWholeMap = async (sinceHours: number, watchedOnly: boolean) => {
+    setPlaybackMsg(null);
+    setPlaybackTrack(null);
+    setPlaybackPlaying(false);
+    try {
+      const tl = await api.getMapTimeline('adsb', sinceHours, watchedOnly, 80);
+      if (!tl.targets.length || tl.end_ts <= 0) {
+        setPlaybackMsg('No saved aircraft routes in this time window yet.');
+        window.setTimeout(() => setPlaybackMsg(null), 4000);
+        return;
+      }
+      setMapTimeline(tl);
+      setTimelineTs(tl.start_ts);
+      setMapPlaying(tl.end_ts > tl.start_ts);
+      setMobileDrawerOpen(false);
+      if (mapRef.current) {
+        const pts: [number, number][] = [];
+        tl.targets.forEach((t) => {
+          if (t.points.length) pts.push([t.points[0].lat, t.points[0].lon]);
+        });
+        if (pts.length >= 2) {
+          mapRef.current.fitBounds(L.latLngBounds(pts), { padding: [48, 48], maxZoom: 11 });
+        } else if (pts.length === 1) {
+          mapRef.current.setView(pts[0], 11);
+        }
+      }
+    } catch {
+      setPlaybackMsg('Failed to load whole-map aircraft history.');
       window.setTimeout(() => setPlaybackMsg(null), 4000);
     }
   };
@@ -481,7 +616,9 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
             prefill={watchPrefill}
             alertRefreshTick={trackerAlertTick}
             activePlaybackId={playbackTrack?.target_id ?? null}
+            wholeMapActive={mapTimeline !== null}
             onPlayTrack={(tid, hrs) => void handlePlayTrack(tid, hrs)}
+            onPlayWholeMap={(hrs, wOnly) => void handlePlayWholeMap(hrs, wOnly)}
             onSelectTarget={(tid) => {
               const found = snapshot.aircraft.find(
                 (a) => a.hex.toUpperCase() === tid.toUpperCase() || a.callsign?.toUpperCase() === tid.toUpperCase()
@@ -576,9 +713,12 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           {selectedAircraft.lat !== null && selectedAircraft.lon !== null && (
             <div className="px-2.5 py-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06] flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-[11px] text-[#85858b]">Target GPS location</div>
+                <div className="text-[11px] text-[#85858b]">Last updated location</div>
                 <div className="text-[12px] font-mono-num text-[#ededed] truncate">
                   {selectedAircraft.lat.toFixed(5)}, {selectedAircraft.lon.toFixed(5)}
+                </div>
+                <div className="text-[11px] font-mono-num text-[#38a3b8] truncate mt-0.5">
+                  Updated {formatLastUpdatedFromAge(selectedAircraft.seen_s, snapshot.now)}
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -729,6 +869,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
                   <div className="text-[11px] font-mono-num text-[#85858b]">
                     {ac.hex}
                     {ac.dist_nm !== null ? ` · ${ac.dist_nm} nm` : ''}
+                    {` · ${formatAgeShort(ac.seen_s)}`}
                   </div>
                 </div>
                 <div className="text-right shrink-0 font-mono-num">
@@ -798,6 +939,20 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
             showTrails={showTrails}
             onToggleTrails={() => setShowTrails((t) => !t)}
           />
+
+          <button
+            type="button"
+            onClick={() => setShowLastKnown((v) => !v)}
+            className={`h-8 px-2.5 rounded-full hk-glass-pill text-[12px] cursor-pointer hidden sm:flex items-center gap-1.5 ${
+              showLastKnown ? 'text-[#38a3b8]' : 'text-[var(--hk-text-secondary)]'
+            }`}
+            title="Show last-known locations of recently seen aircraft"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${showLastKnown ? 'bg-[#38a3b8]' : 'bg-[#85858b]'}`}
+            />
+            <span>Last known</span>
+          </button>
 
           <div className="relative">
             <button
@@ -872,25 +1027,44 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           </div>
         )}
 
-        {playbackTrack && (
+        {mapTimeline ? (
           <RoutePlaybackBar
-            track={playbackTrack}
-            cursorIndex={playbackIdx}
-            playing={playbackPlaying}
-            speedMult={playbackSpeed}
-            follow={playbackFollow}
-            onTogglePlay={() => setPlaybackPlaying((p) => !p)}
-            onSeek={setPlaybackIdx}
-            onChangeSpeed={setPlaybackSpeed}
-            onToggleFollow={() => setPlaybackFollow((f) => !f)}
+            mode="map"
+            timeline={mapTimeline}
+            currentTs={timelineTs}
+            activeCount={activeReplayCount}
+            playing={mapPlaying}
+            speedMult={mapSpeed}
+            onTogglePlay={() => setMapPlaying((p) => !p)}
+            onSeekTs={setTimelineTs}
+            onChangeSpeed={setMapSpeed}
             onClose={() => {
-              setPlaybackPlaying(false);
-              setPlaybackTrack(null);
+              setMapPlaying(false);
+              setMapTimeline(null);
             }}
           />
+        ) : (
+          playbackTrack && (
+            <RoutePlaybackBar
+              mode="single"
+              track={playbackTrack}
+              cursorIndex={playbackIdx}
+              playing={playbackPlaying}
+              speedMult={playbackSpeed}
+              follow={playbackFollow}
+              onTogglePlay={() => setPlaybackPlaying((p) => !p)}
+              onSeek={setPlaybackIdx}
+              onChangeSpeed={setPlaybackSpeed}
+              onToggleFollow={() => setPlaybackFollow((f) => !f)}
+              onClose={() => {
+                setPlaybackPlaying(false);
+                setPlaybackTrack(null);
+              }}
+            />
+          )
         )}
 
-        {!isRunning && !playbackTrack && (
+        {!isRunning && !playbackTrack && !mapTimeline && (
           <div className="absolute inset-0 z-[450] bg-[#0f0f10]/35 flex items-center justify-center p-6 pointer-events-none">
             <div className="pointer-events-auto max-w-sm p-5 rounded-2xl hk-glass-panel space-y-3">
               <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--hk-text)]">

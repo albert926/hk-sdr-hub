@@ -31,7 +31,9 @@ interface TrackerDrawerSectionProps {
   prefill?: WatchDraftPrefill | null;
   alertRefreshTick: number;
   activePlaybackId: string | null;
+  wholeMapActive?: boolean;
   onPlayTrack: (targetId: string, sinceHours: number) => void;
+  onPlayWholeMap: (sinceHours: number, watchedOnly: boolean) => void;
   onSelectTarget?: (targetId: string) => void;
 }
 
@@ -73,7 +75,9 @@ export const TrackerDrawerSection: React.FC<TrackerDrawerSectionProps> = ({
   prefill,
   alertRefreshTick,
   activePlaybackId,
+  wholeMapActive = false,
   onPlayTrack,
+  onPlayWholeMap,
   onSelectTarget,
 }) => {
   const defaultMoveKt = kind === 'ais' ? '0.5' : '20';
@@ -585,6 +589,25 @@ export const TrackerDrawerSection: React.FC<TrackerDrawerSectionProps> = ({
           className="accent-[#38a3b8]"
         />
       </label>
+
+      {tracks.length > 0 && (
+        <button
+          type="button"
+          onClick={() => onPlayWholeMap(sinceHours, watchedOnly)}
+          className={`w-full h-8 px-3 rounded-[9px] text-[12px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+            wholeMapActive
+              ? 'bg-[#d99b26] text-[#0f0f10]'
+              : 'bg-[#38a3b8] hover:opacity-95 text-[#0f0f10]'
+          }`}
+        >
+          <Play className="w-3.5 h-3.5" />
+          <span>
+            {wholeMapActive
+              ? 'Replaying whole map'
+              : `Play whole map (${tracks.length} ${kind === 'ais' ? 'vessels' : 'aircraft'})`}
+          </span>
+        </button>
+      )}
 
       {tracks.length === 0 ? (
         <div className="p-4 rounded-[10px] bg-[#141415] border border-[#ededed]/[0.06] text-[12px] text-[#85858b] space-y-1.5">

@@ -21,10 +21,18 @@ import { MAP_STYLES, MapStyleId, SEAMARK_TILE_URL, getMapStyle } from '../mapSty
 import {
   AisSnapshot,
   HardwareStatus,
+  MapTimelineDetail,
   RecordedTrackDetail,
+  RecordedTrackSummary,
   VesselEnrichment,
   VesselRecord,
 } from '../types';
+import {
+  formatAgeShort,
+  formatLastUpdatedFromAge,
+  formatLastUpdatedFromEpoch,
+  interpolateTimelineTarget,
+} from '../trackerUtils';
 import { MapStylePicker } from './MapStylePicker';
 import { RoutePlaybackBar } from './RoutePlaybackBar';
 import { TrackerDrawerSection, WatchDraftPrefill } from './TrackerDrawerSection';
@@ -60,14 +68,17 @@ function vesselColor(vClass: VesselRecord['vessel_class'], selected: boolean): s
   }
 }
 
-function makeShipIcon(v: VesselRecord, selected: boolean): L.DivIcon {
+function makeShipIcon(v: VesselRecord, selected: boolean, stale = false): L.DivIcon {
   const angle = v.heading_deg ?? v.cog_deg ?? 0;
   const fill = vesselColor(v.vessel_class, selected);
   const size = selected ? 24 : 20;
   const ring = selected
     ? `<circle cx="12" cy="12" r="10.5" fill="none" stroke="#38a3b8" stroke-width="1.3" stroke-dasharray="3 2"/>`
-    : '';
-  const html = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" style="transform: rotate(${angle}deg); display:block;">
+    : stale
+      ? `<circle cx="12" cy="12" r="10" fill="none" stroke="#85858b" stroke-width="1" stroke-dasharray="2 2"/>`
+      : '';
+  const opacity = stale ? 'opacity:0.58;' : '';
+  const html = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" style="transform: rotate(${angle}deg); display:block; ${opacity}">
     ${ring}
     <path d="M12 3L17 19L12 16.2L7 19L12 3Z" fill="${fill}" stroke="#0f0f10" stroke-width="1"/>
   </svg>`;
@@ -108,6 +119,13 @@ export const AisView: React.FC<AisViewProps> = ({
   const [playbackSpeed, setPlaybackSpeed] = useState(15);
   const [playbackFollow, setPlaybackFollow] = useState(true);
   const [playbackMsg, setPlaybackMsg] = useState<string | null>(null);
+  const [mapTimeline, setMapTimeline] = useState<MapTimelineDetail | null>(null);
+  const [timelineTs, setTimelineTs] = useState(0);
+  const [mapPlaying, setMapPlaying] = useState(false);
+  const [mapSpeed, setMapSpeed] = useState(60);
+  const [activeReplayCount, setActiveReplayCount] = useState(0);
+  const [lastKnownTracks, setLastKnownTracks] = useState<RecordedTrackSummary[]>([]);
+  const [showLastKnown, setShowLastKnown] = useState(true);
 
   const [selectedMmsi, setSelectedMmsi] = useState<string | null>(null);
   const [enrichment, setEnrichment] = useState<VesselEnrichment | null>(null);
@@ -271,7 +289,12 @@ export const AisView: React.FC<AisViewProps> = ({
     vLayer.clearLayers();
     tLayer.clearLayers();
 
+    // Hide live vessels while replaying whole-map or single-target history
+    if (mapTimeline) return;
+
+    const liveMmsi = new Set<string>();
     snapshot.vessels.forEach((v) => {
+      liveMmsi.add(v.mmsi);
       const isSelected = v.mmsi === selectedMmsi;
       if (showTrails && v.trail.length >= 2 && isSelected) {
         L.polyline(v.trail, {
@@ -283,11 +306,12 @@ export const AisView: React.FC<AisViewProps> = ({
 
       if (v.lat !== null && v.lon !== null) {
         const marker = L.marker([v.lat, v.lon], {
-          icon: makeShipIcon(v, isSelected),
+          icon: makeShipIcon(v, isSelected, v.age_s > 180),
         });
         const label = v.shipname || `MMSI ${v.mmsi}`;
         const spdStr = v.sog_kt !== null ? `${v.sog_kt} kt` : 'SOG —';
-        marker.bindTooltip(`${label} · ${spdStr}`, {
+        const updStr = formatLastUpdatedFromAge(v.age_s, snapshot.now);
+        marker.bindTooltip(`${label} · ${spdStr} · ${updStr}`, {
           direction: 'top',
           offset: [0, -10],
           className: 'hk-marker-tooltip',
@@ -296,7 +320,72 @@ export const AisView: React.FC<AisViewProps> = ({
         marker.addTo(vLayer);
       }
     });
-  }, [snapshot.vessels, selectedMmsi, showTrails]);
+
+    // Plot last-known locations from SQLite for vessels that dropped out of live snapshot
+    if (showLastKnown) {
+      lastKnownTracks.forEach((tr) => {
+        if (liveMmsi.has(tr.target_id)) return;
+        if (tr.last_lat === null || tr.last_lon === null) return;
+        const isSelected = tr.target_id === selectedMmsi;
+        const ghost: VesselRecord = {
+          mmsi: tr.target_id,
+          shipname: tr.name,
+          callsign: null,
+          shiptype: null,
+          shiptype_text: null,
+          vessel_class: 'other',
+          destination: null,
+          status_text: tr.last_status,
+          lat: tr.last_lat,
+          lon: tr.last_lon,
+          sog_kt: tr.last_speed_kt,
+          cog_deg: tr.last_heading,
+          heading_deg: tr.last_heading,
+          channel: null,
+          signal_db: null,
+          dist_nm: null,
+          msg_count: tr.point_count,
+          age_s: Math.max(0, Date.now() / 1000 - tr.last_seen),
+          trail: [],
+        };
+        const marker = L.marker([tr.last_lat, tr.last_lon], {
+          icon: makeShipIcon(ghost, isSelected, true),
+        });
+        const spdStr = tr.last_speed_kt !== null ? `${tr.last_speed_kt.toFixed(1)} kt` : 'Last known';
+        marker.bindTooltip(
+          `${tr.name} · ${spdStr} · Last updated ${formatLastUpdatedFromEpoch(tr.last_seen)}`,
+          {
+            direction: 'top',
+            offset: [0, -10],
+            className: 'hk-marker-tooltip',
+          }
+        );
+        marker.on('click', () => {
+          void handlePlayTrack(tr.target_id, 24);
+        });
+        marker.addTo(vLayer);
+      });
+    }
+  }, [snapshot.vessels, snapshot.now, selectedMmsi, showTrails, mapTimeline, showLastKnown, lastKnownTracks]);
+
+  // Periodically refresh SQLite last-known vessels for map persistence
+  useEffect(() => {
+    let alive = true;
+    const pullLastKnown = () => {
+      api
+        .getRecordedTracks('ais', false, 24, 100)
+        .then((res) => {
+          if (alive) setLastKnownTracks(res.tracks || []);
+        })
+        .catch(() => {});
+    };
+    pullLastKnown();
+    const id = window.setInterval(pullLastKnown, 20000);
+    return () => {
+      alive = false;
+      window.clearInterval(id);
+    };
+  }, [trackerAlertTick]);
 
   useEffect(() => {
     api
@@ -307,11 +396,65 @@ export const AisView: React.FC<AisViewProps> = ({
       .catch(() => {});
   }, [trackerAlertTick, drawerTab]);
 
-  // Render recorded vessel route polyline + animated playback marker
+  // Render recorded vessel route polyline + animated playback marker (single-target or whole-map)
   useEffect(() => {
     const pbLayer = playbackLayerRef.current;
     if (!pbLayer) return;
     pbLayer.clearLayers();
+
+    if (mapTimeline && mapTimeline.targets.length > 0) {
+      let visible = 0;
+      mapTimeline.targets.forEach((t) => {
+        const st = interpolateTimelineTarget(t, timelineTs, 900, 3600);
+        if (!st) return;
+        visible += 1;
+
+        if (st.trailCoords.length >= 2) {
+          L.polyline(st.trailCoords, {
+            color: t.watched ? '#4cc38a' : '#d99b26',
+            weight: t.watched ? 2.2 : 1.4,
+            opacity: st.isStale ? 0.35 : 0.72,
+          }).addTo(pbLayer);
+        }
+
+        const pseudoVessel: VesselRecord = {
+          mmsi: t.target_id,
+          shipname: t.name,
+          callsign: null,
+          shiptype: null,
+          shiptype_text: null,
+          vessel_class: t.watched ? 'passenger' : 'cargo',
+          destination: null,
+          status_text: st.statusText,
+          lat: st.lat,
+          lon: st.lon,
+          sog_kt: st.speedKt,
+          cog_deg: st.headingDeg,
+          heading_deg: st.headingDeg,
+          channel: null,
+          signal_db: null,
+          dist_nm: null,
+          msg_count: t.points.length,
+          age_s: Math.max(0, timelineTs - st.lastPtTs),
+          trail: [],
+        };
+
+        L.marker([st.lat, st.lon], {
+          icon: makeShipIcon(pseudoVessel, t.watched, st.isStale),
+        })
+          .bindTooltip(
+            `${t.name} · ${st.speedKt !== null ? `${st.speedKt.toFixed(1)} kt` : '— kt'} · ${
+              st.isStale
+                ? `Last known ${formatAgeShort(timelineTs - st.lastPtTs)}`
+                : new Date(st.lastPtTs * 1000).toLocaleTimeString()
+            }`,
+            { direction: 'top', offset: [0, -10], className: 'hk-marker-tooltip' }
+          )
+          .addTo(pbLayer);
+      });
+      setActiveReplayCount(visible);
+      return;
+    }
 
     if (!playbackTrack || playbackTrack.points.length === 0) return;
 
@@ -362,7 +505,7 @@ export const AisView: React.FC<AisViewProps> = ({
       icon: makeShipIcon(pseudoVessel, true),
     })
       .bindTooltip(
-        `${playbackTrack.name} · ${cur.speed_kt !== null ? `${cur.speed_kt.toFixed(1)} kt` : '— kt'}`,
+        `${playbackTrack.name} · ${cur.speed_kt !== null ? `${cur.speed_kt.toFixed(1)} kt` : '— kt'} · ${new Date(cur.ts * 1000).toLocaleTimeString()}`,
         { direction: 'top', offset: [0, -10], className: 'hk-marker-tooltip' }
       )
       .addTo(pbLayer);
@@ -370,10 +513,12 @@ export const AisView: React.FC<AisViewProps> = ({
     if (playbackFollow && mapRef.current) {
       mapRef.current.panTo([cur.lat, cur.lon], { animate: false });
     }
-  }, [playbackTrack, playbackIdx, playbackFollow]);
+  }, [playbackTrack, playbackIdx, playbackFollow, mapTimeline, timelineTs]);
 
   const handlePlayTrack = async (targetId: string, sinceHours = 24) => {
     setPlaybackMsg(null);
+    setMapTimeline(null);
+    setMapPlaying(false);
     try {
       const detail = await api.getTrackPoints('ais', targetId, sinceHours);
       if (!detail.points.length) {
@@ -390,6 +535,38 @@ export const AisView: React.FC<AisViewProps> = ({
       }
     } catch {
       setPlaybackMsg(`Failed to load recorded route for ${targetId}`);
+      window.setTimeout(() => setPlaybackMsg(null), 4000);
+    }
+  };
+
+  const handlePlayWholeMap = async (sinceHours: number, watchedOnly: boolean) => {
+    setPlaybackMsg(null);
+    setPlaybackTrack(null);
+    setPlaybackPlaying(false);
+    try {
+      const tl = await api.getMapTimeline('ais', sinceHours, watchedOnly, 80);
+      if (!tl.targets.length || tl.end_ts <= 0) {
+        setPlaybackMsg('No saved vessel routes in this time window yet.');
+        window.setTimeout(() => setPlaybackMsg(null), 4000);
+        return;
+      }
+      setMapTimeline(tl);
+      setTimelineTs(tl.start_ts);
+      setMapPlaying(tl.end_ts > tl.start_ts);
+      setMobileDrawerOpen(false);
+      if (mapRef.current) {
+        const pts: [number, number][] = [];
+        tl.targets.forEach((t) => {
+          if (t.points.length) pts.push([t.points[0].lat, t.points[0].lon]);
+        });
+        if (pts.length >= 2) {
+          mapRef.current.fitBounds(L.latLngBounds(pts), { padding: [48, 48], maxZoom: 13 });
+        } else if (pts.length === 1) {
+          mapRef.current.setView(pts[0], 13);
+        }
+      }
+    } catch {
+      setPlaybackMsg('Failed to load whole-map vessel history.');
       window.setTimeout(() => setPlaybackMsg(null), 4000);
     }
   };
@@ -485,7 +662,9 @@ export const AisView: React.FC<AisViewProps> = ({
             prefill={watchPrefill}
             alertRefreshTick={trackerAlertTick}
             activePlaybackId={playbackTrack?.target_id ?? null}
+            wholeMapActive={mapTimeline !== null}
             onPlayTrack={(tid, hrs) => void handlePlayTrack(tid, hrs)}
+            onPlayWholeMap={(hrs, wOnly) => void handlePlayWholeMap(hrs, wOnly)}
             onSelectTarget={(tid) => {
               const found = snapshot.vessels.find(
                 (v) => v.mmsi === tid || v.shipname?.toUpperCase() === tid.toUpperCase()
@@ -573,9 +752,12 @@ export const AisView: React.FC<AisViewProps> = ({
           {selectedVessel.lat !== null && selectedVessel.lon !== null && (
             <div className="px-2.5 py-2 rounded-[8px] bg-[#141415] border border-[#ededed]/[0.06] flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-[11px] text-[#85858b]">Target GPS location</div>
+                <div className="text-[11px] text-[#85858b]">Last updated location</div>
                 <div className="text-[12px] font-mono-num text-[#ededed] truncate">
                   {selectedVessel.lat.toFixed(5)}, {selectedVessel.lon.toFixed(5)}
+                </div>
+                <div className="text-[11px] font-mono-num text-[#38a3b8] truncate mt-0.5">
+                  Updated {formatLastUpdatedFromAge(selectedVessel.age_s, snapshot.now)}
                 </div>
               </div>
               <div className="flex items-center gap-1 shrink-0">
@@ -719,7 +901,8 @@ export const AisView: React.FC<AisViewProps> = ({
                     {v.sog_kt !== null ? `${v.sog_kt} kt` : '—'}
                   </div>
                   <div className="text-[11px] text-[#85858b]">
-                    {v.channel ? `Ch ${v.channel}` : `${v.age_s}s`}
+                    {v.channel ? `Ch ${v.channel} · ` : ''}
+                    {formatAgeShort(v.age_s)}
                   </div>
                 </div>
               </button>
@@ -780,6 +963,20 @@ export const AisView: React.FC<AisViewProps> = ({
             showTrails={showTrails}
             onToggleTrails={() => setShowTrails((t) => !t)}
           />
+
+          <button
+            type="button"
+            onClick={() => setShowLastKnown((v) => !v)}
+            className={`h-8 px-2.5 rounded-full hk-glass-pill text-[12px] cursor-pointer hidden sm:flex items-center gap-1.5 ${
+              showLastKnown ? 'text-[#38a3b8]' : 'text-[var(--hk-text-secondary)]'
+            }`}
+            title="Show last-known locations of recently seen vessels"
+          >
+            <span
+              className={`w-1.5 h-1.5 rounded-full ${showLastKnown ? 'bg-[#38a3b8]' : 'bg-[#85858b]'}`}
+            />
+            <span>Last known</span>
+          </button>
 
           <div className="relative">
             <button
@@ -854,25 +1051,44 @@ export const AisView: React.FC<AisViewProps> = ({
           </div>
         )}
 
-        {playbackTrack && (
+        {mapTimeline ? (
           <RoutePlaybackBar
-            track={playbackTrack}
-            cursorIndex={playbackIdx}
-            playing={playbackPlaying}
-            speedMult={playbackSpeed}
-            follow={playbackFollow}
-            onTogglePlay={() => setPlaybackPlaying((p) => !p)}
-            onSeek={setPlaybackIdx}
-            onChangeSpeed={setPlaybackSpeed}
-            onToggleFollow={() => setPlaybackFollow((f) => !f)}
+            mode="map"
+            timeline={mapTimeline}
+            currentTs={timelineTs}
+            activeCount={activeReplayCount}
+            playing={mapPlaying}
+            speedMult={mapSpeed}
+            onTogglePlay={() => setMapPlaying((p) => !p)}
+            onSeekTs={setTimelineTs}
+            onChangeSpeed={setMapSpeed}
             onClose={() => {
-              setPlaybackPlaying(false);
-              setPlaybackTrack(null);
+              setMapPlaying(false);
+              setMapTimeline(null);
             }}
           />
+        ) : (
+          playbackTrack && (
+            <RoutePlaybackBar
+              mode="single"
+              track={playbackTrack}
+              cursorIndex={playbackIdx}
+              playing={playbackPlaying}
+              speedMult={playbackSpeed}
+              follow={playbackFollow}
+              onTogglePlay={() => setPlaybackPlaying((p) => !p)}
+              onSeek={setPlaybackIdx}
+              onChangeSpeed={setPlaybackSpeed}
+              onToggleFollow={() => setPlaybackFollow((f) => !f)}
+              onClose={() => {
+                setPlaybackPlaying(false);
+                setPlaybackTrack(null);
+              }}
+            />
+          )
         )}
 
-        {!isRunning && !playbackTrack && (
+        {!isRunning && !playbackTrack && !mapTimeline && (
           <div className="absolute inset-0 z-[450] bg-[#0f0f10]/35 flex items-center justify-center p-6 pointer-events-none">
             <div className="pointer-events-auto max-w-sm p-5 rounded-2xl hk-glass-panel space-y-3">
               <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--hk-text)]">
