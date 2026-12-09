@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Plane, Radio, Satellite, Ship } from 'lucide-react';
+import { Bell, Plane, Radio, Satellite, Ship, X } from 'lucide-react';
 import { api, setApiBaseUrl, wsUrl } from './api';
 import { PcmStreamPlayer } from './audioPlayer';
 import { AdsbView } from './components/AdsbView';
@@ -17,6 +17,7 @@ import { isWebUsbSupported } from './webusb/webusbTypes';
 import {
   AdsbSnapshot,
   AisSnapshot,
+  AlertEvent,
   AntennaCoachProfile,
   AppMode,
   AudioMeta,
@@ -91,6 +92,8 @@ export const App: React.FC = () => {
   const [scanningFm, setScanningFm] = useState(false);
   const [gpsBusy, setGpsBusy] = useState(false);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
+  const [trackerAlertTick, setTrackerAlertTick] = useState(0);
+  const [activeAlertToast, setActiveAlertToast] = useState<AlertEvent | null>(null);
   const [locationAccuracyM, setLocationAccuracyM] = useState<number | null>(() => {
     try {
       const raw = localStorage.getItem('hk_sdr_user_location');
@@ -270,6 +273,15 @@ export const App: React.FC = () => {
     connectWs('/ws/ais', (data) => setAisSnap(data as AisSnapshot));
     connectWs('/ws/waterfall', (data) => setWaterfallFrame(data as WaterfallFrame));
     connectWs('/ws/gps', (data) => setGpsSnap(data as GpsSnapshot));
+    connectWs('/ws/tracker', (data) => {
+      const ev = data as AlertEvent;
+      if (!ev || !ev.message) return;
+      setTrackerAlertTick((n) => n + 1);
+      setActiveAlertToast(ev);
+      window.setTimeout(() => {
+        setActiveAlertToast((prev) => (prev?.id === ev.id ? null : prev));
+      }, 9000);
+    });
 
     return () => {
       alive = false;
@@ -808,6 +820,7 @@ export const App: React.FC = () => {
               <AdsbView
                 status={status}
                 snapshot={adsbSnap}
+                trackerAlertTick={trackerAlertTick}
                 onStartAdsb={() => void handleSelectMode('adsb', true)}
                 onLocateDevice={handleLocateDevice}
                 onLocateV4lGps={() => void handleLocateV4lGps()}
@@ -820,6 +833,7 @@ export const App: React.FC = () => {
               <AisView
                 status={status}
                 snapshot={aisSnap}
+                trackerAlertTick={trackerAlertTick}
                 onStartAis={() => void handleSelectMode('ais', true)}
                 onLocateDevice={handleLocateDevice}
                 onLocateV4lGps={() => void handleLocateV4lGps()}
@@ -876,6 +890,41 @@ export const App: React.FC = () => {
           </div>
         )}
       </main>
+
+      {/* Live background tracker alert toast */}
+      {activeAlertToast && (
+        <div className="fixed top-14 left-1/2 -translate-x-1/2 z-[1100] max-w-md w-[calc(100%-24px)] px-3.5 py-2.5 rounded-2xl hk-glass-panel border border-[#38a3b8]/50 flex items-center justify-between gap-3 hk-modal-in">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Bell className="w-4 h-4 text-[#38a3b8] shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#38a3b8]">
+                {activeAlertToast.kind.toUpperCase()} Alert
+              </div>
+              <div className="text-[12px] text-[#ededed] truncate">{activeAlertToast.message}</div>
+            </div>
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setViewMode(activeAlertToast.kind);
+                setActiveAlertToast(null);
+              }}
+              className="h-7 px-2.5 rounded-lg bg-[#38a3b8] text-[#0f0f10] text-[11px] font-semibold cursor-pointer"
+            >
+              View
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveAlertToast(null)}
+              className="w-7 h-7 rounded-lg bg-[#19191b] text-[#a1a1a6] hover:text-[#ededed] flex items-center justify-center cursor-pointer"
+              aria-label="Dismiss alert"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Mobile bottom mode switcher */}
       {userRole !== null && (

@@ -1,10 +1,15 @@
 import {
   AircraftEnrichment,
+  AlertEvent,
   FmNetwork,
   GpsSnapshot,
   HardwareStatus,
   PresetsPayload,
+  RecordedTrackDetail,
+  RecordedTrackSummary,
+  TrackKind,
   VesselEnrichment,
+  WatchRule,
 } from './types';
 
 let apiBaseUrl = '';
@@ -126,6 +131,46 @@ export const api = {
     const qs = params.toString() ? `?${params.toString()}` : '';
     return requestJson<VesselEnrichment>(`/api/enrich/vessel/${encodeURIComponent(mmsi)}${qs}`);
   },
+  getWatchRules: (kind?: TrackKind) =>
+    requestJson<{ rules: WatchRule[] }>(
+      `/api/tracker/rules${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`
+    ),
+  saveWatchRule: (rule: Partial<WatchRule> & { kind: TrackKind }) =>
+    requestJson<{ rule: WatchRule }>('/api/tracker/rules', {
+      method: 'POST',
+      body: JSON.stringify(rule),
+    }),
+  deleteWatchRule: (ruleId: string) =>
+    requestJson<{ deleted: boolean }>(`/api/tracker/rules/${encodeURIComponent(ruleId)}`, {
+      method: 'DELETE',
+    }),
+  getTrackerAlerts: (kind?: TrackKind, limit = 100) =>
+    requestJson<{ alerts: AlertEvent[] }>(
+      `/api/tracker/alerts?limit=${limit}${kind ? `&kind=${encodeURIComponent(kind)}` : ''}`
+    ),
+  ackTrackerAlerts: (kind?: TrackKind) =>
+    requestJson<{ ok: boolean }>(
+      `/api/tracker/alerts/ack${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`,
+      { method: 'POST' }
+    ),
+  clearTrackerAlerts: (kind?: TrackKind) =>
+    requestJson<{ ok: boolean }>(
+      `/api/tracker/alerts${kind ? `?kind=${encodeURIComponent(kind)}` : ''}`,
+      { method: 'DELETE' }
+    ),
+  getRecordedTracks: (kind: TrackKind, watchedOnly = false, sinceHours = 24, limit = 100) =>
+    requestJson<{ tracks: RecordedTrackSummary[] }>(
+      `/api/tracker/tracks?kind=${encodeURIComponent(kind)}&watched_only=${watchedOnly}&since_hours=${sinceHours}&limit=${limit}`
+    ),
+  getTrackPoints: (kind: TrackKind, targetId: string, sinceHours = 24) =>
+    requestJson<RecordedTrackDetail>(
+      `/api/tracker/tracks/${encodeURIComponent(kind)}/${encodeURIComponent(targetId)}?since_hours=${sinceHours}`
+    ),
+  deleteTrack: (kind: TrackKind, targetId: string) =>
+    requestJson<{ deleted: boolean }>(
+      `/api/tracker/tracks/${encodeURIComponent(kind)}/${encodeURIComponent(targetId)}`,
+      { method: 'DELETE' }
+    ),
 };
 
 export function wsUrl(path: string): string {

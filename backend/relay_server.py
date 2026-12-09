@@ -21,6 +21,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import FRONTEND_DIST, get_antenna_coach, get_fm_networks_sorted, load_presets
 from backend.enrichment import enrich_aircraft, enrich_vessel, lookup_ip_location
+from backend.tracker_service import TrackerService
 
 
 def _offline_status(
@@ -106,6 +107,7 @@ class RelayHub:
         self.waterfall_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.gps_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.audio_queues: Set[asyncio.Queue[Tuple[str, Any]]] = set()
+        self.tracker_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
 
         self.pending_cmds: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         self.measured_fm_db: Dict[int, float] = {}
@@ -222,6 +224,7 @@ class RelayHub:
 
 
 hub = RelayHub()
+tracker = TrackerService()
 app = FastAPI(title="HK SDR Hub — Relay Server", version="2.1.0")
 
 app.add_middleware(
@@ -289,6 +292,95 @@ async def get_vessel_enrichment(
     imo: Optional[int] = None,
 ) -> Dict[str, Any]:
     return await enrich_vessel(mmsi=mmsi, shipname=shipname, imo=imo)
+
+
+@app.get("/api/tracker/rules")
+async def get_tracker_rules(kind: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        return {"rules": tracker.list_rules(kind=kind)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/tracker/rules")
+async def upsert_tracker_rule(request: Request) -> Dict[str, Any]:
+    try:
+        payload = await request.json()
+        rule = tracker.upsert_rule(payload if isinstance(payload, dict) else {})
+        return {"rule": rule}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/tracker/rules/{rule_id}")
+async def delete_tracker_rule(rule_id: str) -> Dict[str, Any]:
+    return {"deleted": tracker.delete_rule(rule_id)}
+
+
+@app.get("/api/tracker/alerts")
+async def get_tracker_alerts(kind: Optional[str] = None, limit: int = 100) -> Dict[str, Any]:
+    try:
+        return {"alerts": tracker.list_alerts(kind=kind, limit=limit)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/tracker/alerts/ack")
+async def ack_tracker_alerts(kind: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        tracker.ack_alerts(kind=kind)
+        return {"ok": True}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/tracker/alerts")
+async def clear_tracker_alerts(kind: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        tracker.clear_alerts(kind=kind)
+        return {"ok": True}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/tracker/tracks")
+async def get_tracker_tracks(
+    kind: Optional[str] = None,
+    watched_only: bool = False,
+    since_hours: float = 24.0,
+    limit: int = 100,
+) -> Dict[str, Any]:
+    try:
+        return {
+            "tracks": tracker.list_tracks(
+                kind=kind,
+                watched_only=watched_only,
+                since_hours=since_hours,
+                limit=limit,
+            )
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/tracker/tracks/{kind}/{target_id}")
+async def get_tracker_track_points(
+    kind: str,
+    target_id: str,
+    since_hours: float = 24.0,
+) -> Dict[str, Any]:
+    try:
+        return tracker.get_track_points(kind=kind, target_id=target_id, since_hours=since_hours)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/tracker/tracks/{kind}/{target_id}")
+async def delete_tracker_track(kind: str, target_id: str) -> Dict[str, Any]:
+    try:
+        return {"deleted": tracker.delete_track(kind=kind, target_id=target_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
 
 async def _relay_post(path: str, request: Request, timeout: float = 20.0) -> JSONResponse:
@@ -492,9 +584,19 @@ async def ws_host(websocket: WebSocket) -> None:
             elif msg_type == "adsb" and isinstance(data, dict):
                 hub.latest_adsb = data
                 hub._enqueue(hub.adsb_queues, data)
+                events = tracker.ingest_adsb(data)
+                if events:
+                    for ev in events:
+                        hub._enqueue(hub.tracker_queues, {k: v for k, v in ev.items() if k != "webhook_url"})
+                    asyncio.create_task(tracker.fire_webhooks(events))
             elif msg_type == "ais" and isinstance(data, dict):
                 hub.latest_ais = data
                 hub._enqueue(hub.ais_queues, data)
+                events = tracker.ingest_ais(data)
+                if events:
+                    for ev in events:
+                        hub._enqueue(hub.tracker_queues, {k: v for k, v in ev.items() if k != "webhook_url"})
+                    asyncio.create_task(tracker.fire_webhooks(events))
             elif msg_type == "waterfall" and isinstance(data, dict):
                 hub._enqueue(hub.waterfall_queues, data)
             elif msg_type == "gps" and isinstance(data, dict):
@@ -630,6 +732,21 @@ async def ws_audio(websocket: WebSocket) -> None:
     finally:
         hub.audio_queues.discard(q)
         await hub.send_subscribers()
+
+
+@app.websocket("/ws/tracker")
+async def ws_tracker(websocket: WebSocket) -> None:
+    await websocket.accept()
+    q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=32)
+    hub.tracker_queues.add(q)
+    try:
+        while True:
+            ev = await q.get()
+            await websocket.send_text(json.dumps(ev))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.tracker_queues.discard(q)
 
 
 if FRONTEND_DIST.exists():

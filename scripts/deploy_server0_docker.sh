@@ -23,12 +23,14 @@ echo "==> [2/5] Ensuring ${RUN_USER} is in docker group..."
 usermod -aG docker "${RUN_USER}" 2>/dev/null || true
 
 echo "==> [3/5] Building and starting hk-sdr-relay Docker container on port 8090..."
+mkdir -p "${REPO}/data"
 docker build -f "${REPO}/Dockerfile.relay" -t hk-sdr-relay:latest "${REPO}"
 docker rm -f hk-sdr-relay 2>/dev/null || true
 docker run -d \
   --name hk-sdr-relay \
   --restart unless-stopped \
   -p 8090:8090 \
+  -v "${REPO}/data:/app/data" \
   hk-sdr-relay:latest
 
 echo "==> [4/5] Opening port 8090/tcp & verifying Apache vhost proxy..."

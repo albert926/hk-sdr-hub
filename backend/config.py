@@ -22,6 +22,8 @@ RTL_SDR_BIN = VENDOR_BIN / "rtl_sdr"
 
 PRESETS_PATH = REPO_ROOT / "presets" / "hk_frequencies.json"
 FRONTEND_DIST = REPO_ROOT / "frontend" / "dist"
+DATA_DIR = Path(os.environ.get("HK_SDR_DATA_DIR", str(REPO_ROOT / "data")))
+TRACKS_DB_PATH = DATA_DIR / "tracks.db"
 
 # Hong Kong reference coordinates
 HK_CENTER_LAT = 22.3193

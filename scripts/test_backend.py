@@ -364,3 +364,137 @@ def test_gps_capture_uses_sync_mode_and_relay_offline_location() -> None:
     hub.user_lat = 22.3193
     hub.user_lon = 114.1694
     hub.location_source = "default_hk"
+
+
+def test_tracker_service_routes_alerts_and_api(tmp_path) -> None:
+    import time
+    from backend.tracker_service import TrackerService
+    from backend.relay_server import app as relay_app
+
+    db_file = tmp_path / "tracks.db"
+    svc = TrackerService(db_path=db_file)
+    try:
+        # Rule 1: Watch vessel 477123400 for moving/stopping + appear
+        rule = svc.upsert_rule(
+            {
+                "kind": "ais",
+                "target_id": "477123400",
+                "label": "Star Ferry Watch",
+                "alert_on_move": True,
+                "alert_on_stop": True,
+                "alert_on_appear": True,
+                "move_speed_kt": 0.5,
+            }
+        )
+        assert rule["target_id"] == "477123400"
+
+        t0 = time.time() - 30.0
+        # Anchored/moored first
+        evs1 = svc.ingest_ais(
+            {
+                "now": t0,
+                "vessels": [
+                    {
+                        "mmsi": "477123400",
+                        "shipname": "STAR FERRY",
+                        "lat": 22.293,
+                        "lon": 114.168,
+                        "sog_kt": 0.1,
+                        "cog_deg": 90.0,
+                        "status_text": "Moored",
+                    }
+                ],
+            }
+        )
+        assert any(e["event_type"] == "appeared" for e in evs1)
+
+        # Starts moving 6s later
+        evs2 = svc.ingest_ais(
+            {
+                "now": t0 + 6.0,
+                "vessels": [
+                    {
+                        "mmsi": "477123400",
+                        "shipname": "STAR FERRY",
+                        "lat": 22.294,
+                        "lon": 114.169,
+                        "sog_kt": 8.4,
+                        "cog_deg": 180.0,
+                        "status_text": "Under way using engine",
+                    }
+                ],
+            }
+        )
+        assert any(e["event_type"] == "started_moving" for e in evs2)
+
+        # Stops moving 6s later
+        evs3 = svc.ingest_ais(
+            {
+                "now": t0 + 12.0,
+                "vessels": [
+                    {
+                        "mmsi": "477123400",
+                        "shipname": "STAR FERRY",
+                        "lat": 22.288,
+                        "lon": 114.161,
+                        "sog_kt": 0.0,
+                        "cog_deg": 180.0,
+                        "status_text": "Moored",
+                    }
+                ],
+            }
+        )
+        assert any(e["event_type"] == "stopped_moving" for e in evs3)
+
+        tracks = svc.list_tracks(kind="ais", watched_only=True, since_hours=24)
+        assert len(tracks) == 1
+        assert tracks[0]["point_count"] == 3
+        detail = svc.get_track_points("ais", "477123400", since_hours=24)
+        assert len(detail["points"]) == 3
+        assert detail["points"][0]["ts"] <= detail["points"][1]["ts"] <= detail["points"][2]["ts"]
+
+        # Rule 2: ADS-B altitude <= 3500 ft and <= 10 nm
+        svc.upsert_rule(
+            {
+                "kind": "adsb",
+                "target_id": "*",
+                "label": "Low approach",
+                "min_alt_ft": 3500,
+                "max_dist_nm": 10,
+            }
+        )
+        adsb_evs = svc.ingest_adsb(
+            {
+                "now": t0 + 20.0,
+                "aircraft": [
+                    {
+                        "hex": "780abc",
+                        "callsign": "CPA101",
+                        "lat": 22.31,
+                        "lon": 113.95,
+                        "alt_ft": 2400,
+                        "gs_kt": 165,
+                        "track_deg": 72,
+                        "dist_nm": 4.2,
+                        "seen_s": 0.5,
+                    }
+                ],
+            }
+        )
+        ev_types = {e["event_type"] for e in adsb_evs}
+        assert {"alt_below", "near_receiver"}.issubset(ev_types)
+    finally:
+        svc.close()
+
+    # Verify REST API endpoints on relay_app
+    client = TestClient(relay_app)
+    r_post = client.post(
+        "/api/tracker/rules",
+        json={"kind": "ais", "target_id": "477999999", "label": "Test Boat", "alert_on_move": True},
+    )
+    assert r_post.status_code == 200
+    created_id = r_post.json()["rule"]["id"]
+    assert any(r["id"] == created_id for r in client.get("/api/tracker/rules?kind=ais").json()["rules"])
+    assert client.get("/api/tracker/tracks?kind=ais").status_code == 200
+    assert client.get("/api/tracker/alerts?kind=ais").status_code == 200
+    assert client.delete(f"/api/tracker/rules/{created_id}").json()["deleted"] is True

@@ -1,14 +1,17 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
+  Bell,
   Check,
   Copy,
   Crosshair,
   ExternalLink,
+  History,
   List,
   LocateFixed,
   Navigation,
   Plane,
+  Play,
   Radio,
   Satellite,
   X,
@@ -16,12 +19,21 @@ import {
 import { api } from '../api';
 import { mountBaseMapLayer } from '../mapLayerHelper';
 import { MAP_STYLES, MapStyleId, getMapStyle } from '../mapStyles';
-import { AdsbSnapshot, AircraftEnrichment, AircraftRecord, HardwareStatus } from '../types';
+import {
+  AdsbSnapshot,
+  AircraftEnrichment,
+  AircraftRecord,
+  HardwareStatus,
+  RecordedTrackDetail,
+} from '../types';
 import { MapStylePicker } from './MapStylePicker';
+import { RoutePlaybackBar } from './RoutePlaybackBar';
+import { TrackerDrawerSection, WatchDraftPrefill } from './TrackerDrawerSection';
 
 interface AdsbViewProps {
   status: HardwareStatus | null;
   snapshot: AdsbSnapshot;
+  trackerAlertTick: number;
   onStartAdsb: () => void;
   onLocateDevice: () => void;
   onLocateV4lGps: () => void;
@@ -63,6 +75,7 @@ function makePlaneIcon(track: number | null, altFt: number | null, selected: boo
 export const AdsbView: React.FC<AdsbViewProps> = ({
   status,
   snapshot,
+  trackerAlertTick,
   onStartAdsb,
   onLocateDevice,
   onLocateV4lGps,
@@ -75,7 +88,18 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
   const aircraftLayerRef = useRef<L.LayerGroup | null>(null);
   const trailLayerRef = useRef<L.LayerGroup | null>(null);
   const refLayerRef = useRef<L.LayerGroup | null>(null);
+  const playbackLayerRef = useRef<L.LayerGroup | null>(null);
   const prevUserCoordRef = useRef<string>('');
+
+  const [drawerTab, setDrawerTab] = useState<'live' | 'watch' | 'history'>('live');
+  const [watchPrefill, setWatchPrefill] = useState<WatchDraftPrefill | null>(null);
+  const [unreadAlerts, setUnreadAlerts] = useState(0);
+  const [playbackTrack, setPlaybackTrack] = useState<RecordedTrackDetail | null>(null);
+  const [playbackIdx, setPlaybackIdx] = useState(0);
+  const [playbackPlaying, setPlaybackPlaying] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState(15);
+  const [playbackFollow, setPlaybackFollow] = useState(true);
+  const [playbackMsg, setPlaybackMsg] = useState<string | null>(null);
 
   const [selectedHex, setSelectedHex] = useState<string | null>(null);
   const [enrichment, setEnrichment] = useState<AircraftEnrichment | null>(null);
@@ -161,6 +185,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
 
     refLayerRef.current = L.layerGroup().addTo(map);
     trailLayerRef.current = L.layerGroup().addTo(map);
+    playbackLayerRef.current = L.layerGroup().addTo(map);
     aircraftLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
@@ -289,6 +314,91 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
     });
   }, [snapshot.aircraft, selectedHex, showTrails]);
 
+  useEffect(() => {
+    api
+      .getTrackerAlerts('adsb', 50)
+      .then((res) => {
+        setUnreadAlerts((res.alerts || []).filter((a) => !a.acknowledged).length);
+      })
+      .catch(() => {});
+  }, [trackerAlertTick, drawerTab]);
+
+  // Render recorded route playback polyline + animated aircraft marker
+  useEffect(() => {
+    const pbLayer = playbackLayerRef.current;
+    if (!pbLayer) return;
+    pbLayer.clearLayers();
+
+    if (!playbackTrack || playbackTrack.points.length === 0) return;
+
+    const coords: [number, number][] = playbackTrack.points.map((p) => [p.lat, p.lon]);
+    if (coords.length >= 2) {
+      L.polyline(coords, {
+        color: '#d99b26',
+        weight: 2.5,
+        opacity: 0.85,
+        dashArray: '6 4',
+      }).addTo(pbLayer);
+    }
+
+    const startPt = coords[0];
+    L.circleMarker(startPt, {
+      radius: 4,
+      color: '#4cc38a',
+      weight: 2,
+      fillColor: '#0f0f10',
+      fillOpacity: 1,
+    })
+      .bindTooltip('Route start', { direction: 'top', className: 'hk-marker-tooltip' })
+      .addTo(pbLayer);
+
+    const idx = Math.max(0, Math.min(playbackTrack.points.length - 1, playbackIdx));
+    const cur = playbackTrack.points[idx];
+    L.marker([cur.lat, cur.lon], {
+      icon: makePlaneIcon(cur.heading_deg, cur.alt_ft, true),
+    })
+      .bindTooltip(
+        `${playbackTrack.name} · ${cur.alt_ft !== null ? `${Math.round(cur.alt_ft).toLocaleString()} ft` : '—'}`,
+        { direction: 'top', offset: [0, -10], className: 'hk-marker-tooltip' }
+      )
+      .addTo(pbLayer);
+
+    if (playbackFollow && mapRef.current) {
+      mapRef.current.panTo([cur.lat, cur.lon], { animate: false });
+    }
+  }, [playbackTrack, playbackIdx, playbackFollow]);
+
+  const handlePlayTrack = async (targetId: string, sinceHours = 24) => {
+    setPlaybackMsg(null);
+    try {
+      const detail = await api.getTrackPoints('adsb', targetId, sinceHours);
+      if (!detail.points.length) {
+        setPlaybackMsg(`No recorded points yet for ${targetId}`);
+        window.setTimeout(() => setPlaybackMsg(null), 4000);
+        return;
+      }
+      setPlaybackTrack(detail);
+      setPlaybackIdx(0);
+      setPlaybackPlaying(detail.points.length > 1);
+      setMobileDrawerOpen(false);
+      if (mapRef.current) {
+        mapRef.current.setView([detail.points[0].lat, detail.points[0].lon], Math.max(mapRef.current.getZoom(), 11));
+      }
+    } catch {
+      setPlaybackMsg(`Failed to load recorded route for ${targetId}`);
+      window.setTimeout(() => setPlaybackMsg(null), 4000);
+    }
+  };
+
+  const handleWatchAircraft = (ac: AircraftRecord) => {
+    setWatchPrefill({
+      target_id: ac.hex,
+      label: ac.callsign || ac.hex,
+      nonce: Date.now(),
+    });
+    setDrawerTab('watch');
+  };
+
   const handleSelectRow = (ac: AircraftRecord) => {
     setSelectedHex(ac.hex);
     setMobileDrawerOpen(false);
@@ -306,6 +416,86 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
 
   const sidebarContent = (
     <>
+      {/* Drawer mode tabs: Live / Watch / History */}
+      <div className="px-3 pt-2.5 pb-2 border-b border-[var(--hk-border)] shrink-0 flex items-center gap-1.5">
+        <div className="flex-1 grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-[var(--hk-surface)] border border-[var(--hk-border)]">
+          <button
+            type="button"
+            onClick={() => setDrawerTab('live')}
+            className={`h-7 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
+              drawerTab === 'live'
+                ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)]'
+                : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)]'
+            }`}
+          >
+            <Plane className="w-3.5 h-3.5" />
+            <span>Live</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerTab('watch')}
+            className={`relative h-7 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
+              drawerTab === 'watch'
+                ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)]'
+                : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)]'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>Watch</span>
+            {unreadAlerts > 0 && (
+              <span className="px-1 min-w-[16px] h-4 rounded-full bg-[#38a3b8] text-[#0f0f10] text-[10px] font-bold flex items-center justify-center">
+                {unreadAlerts}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerTab('history')}
+            className={`h-7 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
+              drawerTab === 'history'
+                ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)]'
+                : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)]'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>History</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setDesktopDrawerOpen(false)}
+          className="hidden md:flex w-8 h-8 rounded-xl bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] items-center justify-center text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] cursor-pointer shrink-0"
+          title="Collapse aircraft drawer"
+          aria-label="Collapse aircraft drawer"
+        >
+          <X className="w-4 h-4 stroke-[1.5]" />
+        </button>
+      </div>
+
+      {drawerTab !== 'live' ? (
+        <>
+          <TrackerDrawerSection
+            kind="adsb"
+            tab={drawerTab}
+            prefill={watchPrefill}
+            alertRefreshTick={trackerAlertTick}
+            activePlaybackId={playbackTrack?.target_id ?? null}
+            onPlayTrack={(tid, hrs) => void handlePlayTrack(tid, hrs)}
+            onSelectTarget={(tid) => {
+              const found = snapshot.aircraft.find(
+                (a) => a.hex.toUpperCase() === tid.toUpperCase() || a.callsign?.toUpperCase() === tid.toUpperCase()
+              );
+              if (found) {
+                setDrawerTab('live');
+                handleSelectRow(found);
+              }
+            }}
+          />
+          {coachNode}
+        </>
+      ) : (
+        <>
       {selectedAircraft && (
         <div className="p-4 border-b border-[#ededed]/[0.08] bg-[#19191b] shrink-0 space-y-3 max-h-[55%] overflow-y-auto">
           {/* Aircraft Photo Header */}
@@ -475,6 +665,25 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
             <span>ICAO {selectedAircraft.hex}</span>
             <span>{enrichment?.country || 'Unknown'}</span>
           </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => handleWatchAircraft(selectedAircraft)}
+              className="h-7 px-2.5 rounded-[7px] bg-[#232325] hover:bg-[#2c2c30] border border-[#ededed]/[0.1] text-[12px] text-[#ededed] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Bell className="w-3.5 h-3.5 text-[#38a3b8]" />
+              <span>Watch alerts</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePlayTrack(selectedAircraft.hex, 24)}
+              className="h-7 px-2.5 rounded-[7px] bg-[#232325] hover:bg-[#2c2c30] border border-[#ededed]/[0.1] text-[12px] text-[#ededed] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5 text-[#4cc38a]" />
+              <span>Play route</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -486,15 +695,6 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           placeholder="Filter callsign or ICAO"
           className="flex-1 min-w-0 h-8 px-3 rounded-xl bg-[var(--hk-surface)] border border-[var(--hk-border)] text-[13px] text-[var(--hk-text)] placeholder-[var(--hk-text-muted)] focus:outline-none focus:border-[var(--hk-accent)]"
         />
-        <button
-          type="button"
-          onClick={() => setDesktopDrawerOpen(false)}
-          className="hidden md:flex w-8 h-8 rounded-xl bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] items-center justify-center text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] cursor-pointer shrink-0"
-          title="Collapse aircraft drawer"
-          aria-label="Collapse aircraft drawer"
-        >
-          <X className="w-4 h-4 stroke-[1.5]" />
-        </button>
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-[#ededed]/[0.06]">
@@ -545,6 +745,8 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
         )}
       </div>
       {coachNode}
+        </>
+      )}
     </>
   );
 
@@ -664,13 +866,31 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
           <span>{snapshot.aircraft_count}</span>
         </button>
 
-        {(gpsNotice || mapFallbackNotice) && (
+        {(gpsNotice || mapFallbackNotice || playbackMsg) && (
           <div className="absolute top-14 left-14 z-[500] max-w-sm px-3.5 py-2 rounded-xl hk-glass-panel text-[12px] text-[var(--hk-text)]">
-            {gpsNotice || mapFallbackNotice}
+            {gpsNotice || mapFallbackNotice || playbackMsg}
           </div>
         )}
 
-        {!isRunning && (
+        {playbackTrack && (
+          <RoutePlaybackBar
+            track={playbackTrack}
+            cursorIndex={playbackIdx}
+            playing={playbackPlaying}
+            speedMult={playbackSpeed}
+            follow={playbackFollow}
+            onTogglePlay={() => setPlaybackPlaying((p) => !p)}
+            onSeek={setPlaybackIdx}
+            onChangeSpeed={setPlaybackSpeed}
+            onToggleFollow={() => setPlaybackFollow((f) => !f)}
+            onClose={() => {
+              setPlaybackPlaying(false);
+              setPlaybackTrack(null);
+            }}
+          />
+        )}
+
+        {!isRunning && !playbackTrack && (
           <div className="absolute inset-0 z-[450] bg-[#0f0f10]/35 flex items-center justify-center p-6 pointer-events-none">
             <div className="pointer-events-auto max-w-sm p-5 rounded-2xl hk-glass-panel space-y-3">
               <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--hk-text)]">

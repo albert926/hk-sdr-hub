@@ -2,12 +2,15 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import L from 'leaflet';
 import {
   Anchor,
+  Bell,
   Check,
   Copy,
   Crosshair,
   ExternalLink,
+  History,
   List,
   LocateFixed,
+  Play,
   Satellite,
   Ship,
   X,
@@ -15,12 +18,21 @@ import {
 import { api } from '../api';
 import { mountBaseMapLayer } from '../mapLayerHelper';
 import { MAP_STYLES, MapStyleId, SEAMARK_TILE_URL, getMapStyle } from '../mapStyles';
-import { AisSnapshot, HardwareStatus, VesselEnrichment, VesselRecord } from '../types';
+import {
+  AisSnapshot,
+  HardwareStatus,
+  RecordedTrackDetail,
+  VesselEnrichment,
+  VesselRecord,
+} from '../types';
 import { MapStylePicker } from './MapStylePicker';
+import { RoutePlaybackBar } from './RoutePlaybackBar';
+import { TrackerDrawerSection, WatchDraftPrefill } from './TrackerDrawerSection';
 
 interface AisViewProps {
   status: HardwareStatus | null;
   snapshot: AisSnapshot;
+  trackerAlertTick: number;
   onStartAis: () => void;
   onLocateDevice: () => void;
   onLocateV4lGps: () => void;
@@ -70,6 +82,7 @@ function makeShipIcon(v: VesselRecord, selected: boolean): L.DivIcon {
 export const AisView: React.FC<AisViewProps> = ({
   status,
   snapshot,
+  trackerAlertTick,
   onStartAis,
   onLocateDevice,
   onLocateV4lGps,
@@ -83,7 +96,18 @@ export const AisView: React.FC<AisViewProps> = ({
   const vesselLayerRef = useRef<L.LayerGroup | null>(null);
   const trackLayerRef = useRef<L.LayerGroup | null>(null);
   const homeLayerRef = useRef<L.LayerGroup | null>(null);
+  const playbackLayerRef = useRef<L.LayerGroup | null>(null);
   const prevUserCoordRef = useRef<string>('');
+
+  const [drawerTab, setDrawerTab] = useState<'live' | 'watch' | 'history'>('live');
+  const [watchPrefill, setWatchPrefill] = useState<WatchDraftPrefill | null>(null);
+  const [unreadAlerts, setUnreadAlerts] = useState(0);
+  const [playbackTrack, setPlaybackTrack] = useState<RecordedTrackDetail | null>(null);
+  const [playbackIdx, setPlaybackIdx] = useState(0);
+  const [playbackPlaying, setPlaybackPlaying] = useState(false);
+  const [playbackSpeed, setPlaybackSpeed] = useState(15);
+  const [playbackFollow, setPlaybackFollow] = useState(true);
+  const [playbackMsg, setPlaybackMsg] = useState<string | null>(null);
 
   const [selectedMmsi, setSelectedMmsi] = useState<string | null>(null);
   const [enrichment, setEnrichment] = useState<VesselEnrichment | null>(null);
@@ -176,6 +200,7 @@ export const AisView: React.FC<AisViewProps> = ({
 
     homeLayerRef.current = L.layerGroup().addTo(map);
     trackLayerRef.current = L.layerGroup().addTo(map);
+    playbackLayerRef.current = L.layerGroup().addTo(map);
     vesselLayerRef.current = L.layerGroup().addTo(map);
     mapRef.current = map;
 
@@ -273,6 +298,111 @@ export const AisView: React.FC<AisViewProps> = ({
     });
   }, [snapshot.vessels, selectedMmsi, showTrails]);
 
+  useEffect(() => {
+    api
+      .getTrackerAlerts('ais', 50)
+      .then((res) => {
+        setUnreadAlerts((res.alerts || []).filter((a) => !a.acknowledged).length);
+      })
+      .catch(() => {});
+  }, [trackerAlertTick, drawerTab]);
+
+  // Render recorded vessel route polyline + animated playback marker
+  useEffect(() => {
+    const pbLayer = playbackLayerRef.current;
+    if (!pbLayer) return;
+    pbLayer.clearLayers();
+
+    if (!playbackTrack || playbackTrack.points.length === 0) return;
+
+    const coords: [number, number][] = playbackTrack.points.map((p) => [p.lat, p.lon]);
+    if (coords.length >= 2) {
+      L.polyline(coords, {
+        color: '#d99b26',
+        weight: 2.5,
+        opacity: 0.85,
+        dashArray: '6 4',
+      }).addTo(pbLayer);
+    }
+
+    L.circleMarker(coords[0], {
+      radius: 4,
+      color: '#4cc38a',
+      weight: 2,
+      fillColor: '#0f0f10',
+      fillOpacity: 1,
+    })
+      .bindTooltip('Route start', { direction: 'top', className: 'hk-marker-tooltip' })
+      .addTo(pbLayer);
+
+    const idx = Math.max(0, Math.min(playbackTrack.points.length - 1, playbackIdx));
+    const cur = playbackTrack.points[idx];
+    const pseudoVessel: VesselRecord = {
+      mmsi: playbackTrack.target_id,
+      shipname: playbackTrack.name,
+      callsign: null,
+      shiptype: null,
+      shiptype_text: null,
+      vessel_class: 'passenger',
+      destination: null,
+      status_text: cur.status_text,
+      lat: cur.lat,
+      lon: cur.lon,
+      sog_kt: cur.speed_kt,
+      cog_deg: cur.heading_deg,
+      heading_deg: cur.heading_deg,
+      channel: null,
+      signal_db: null,
+      dist_nm: null,
+      msg_count: 1,
+      age_s: 0,
+      trail: [],
+    };
+    L.marker([cur.lat, cur.lon], {
+      icon: makeShipIcon(pseudoVessel, true),
+    })
+      .bindTooltip(
+        `${playbackTrack.name} · ${cur.speed_kt !== null ? `${cur.speed_kt.toFixed(1)} kt` : '— kt'}`,
+        { direction: 'top', offset: [0, -10], className: 'hk-marker-tooltip' }
+      )
+      .addTo(pbLayer);
+
+    if (playbackFollow && mapRef.current) {
+      mapRef.current.panTo([cur.lat, cur.lon], { animate: false });
+    }
+  }, [playbackTrack, playbackIdx, playbackFollow]);
+
+  const handlePlayTrack = async (targetId: string, sinceHours = 24) => {
+    setPlaybackMsg(null);
+    try {
+      const detail = await api.getTrackPoints('ais', targetId, sinceHours);
+      if (!detail.points.length) {
+        setPlaybackMsg(`No recorded points yet for ${targetId}`);
+        window.setTimeout(() => setPlaybackMsg(null), 4000);
+        return;
+      }
+      setPlaybackTrack(detail);
+      setPlaybackIdx(0);
+      setPlaybackPlaying(detail.points.length > 1);
+      setMobileDrawerOpen(false);
+      if (mapRef.current) {
+        mapRef.current.setView([detail.points[0].lat, detail.points[0].lon], Math.max(mapRef.current.getZoom(), 13));
+      }
+    } catch {
+      setPlaybackMsg(`Failed to load recorded route for ${targetId}`);
+      window.setTimeout(() => setPlaybackMsg(null), 4000);
+    }
+  };
+
+  const handleWatchVessel = (v: VesselRecord) => {
+    setWatchPrefill({
+      target_id: v.mmsi,
+      label: v.shipname || `MMSI ${v.mmsi}`,
+      nonce: Date.now(),
+    });
+    setDrawerTab('watch');
+  };
+
   const handleSelectRow = (v: VesselRecord) => {
     setSelectedMmsi(v.mmsi);
     setMobileDrawerOpen(false);
@@ -290,6 +420,86 @@ export const AisView: React.FC<AisViewProps> = ({
 
   const sidebarContent = (
     <>
+      {/* Drawer mode tabs: Live / Watch / History */}
+      <div className="px-3 pt-2.5 pb-2 border-b border-[var(--hk-border)] shrink-0 flex items-center gap-1.5">
+        <div className="flex-1 grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-[var(--hk-surface)] border border-[var(--hk-border)]">
+          <button
+            type="button"
+            onClick={() => setDrawerTab('live')}
+            className={`h-7 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
+              drawerTab === 'live'
+                ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)]'
+                : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)]'
+            }`}
+          >
+            <Ship className="w-3.5 h-3.5" />
+            <span>Live</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerTab('watch')}
+            className={`relative h-7 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
+              drawerTab === 'watch'
+                ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)]'
+                : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)]'
+            }`}
+          >
+            <Bell className="w-3.5 h-3.5" />
+            <span>Watch</span>
+            {unreadAlerts > 0 && (
+              <span className="px-1 min-w-[16px] h-4 rounded-full bg-[#38a3b8] text-[#0f0f10] text-[10px] font-bold flex items-center justify-center">
+                {unreadAlerts}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setDrawerTab('history')}
+            className={`h-7 rounded-[8px] text-[12px] font-medium flex items-center justify-center gap-1 cursor-pointer ${
+              drawerTab === 'history'
+                ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)]'
+                : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)]'
+            }`}
+          >
+            <History className="w-3.5 h-3.5" />
+            <span>History</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setDesktopDrawerOpen(false)}
+          className="hidden md:flex w-8 h-8 rounded-xl bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] items-center justify-center text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] cursor-pointer shrink-0"
+          title="Collapse vessels drawer"
+          aria-label="Collapse vessels drawer"
+        >
+          <X className="w-4 h-4 stroke-[1.5]" />
+        </button>
+      </div>
+
+      {drawerTab !== 'live' ? (
+        <>
+          <TrackerDrawerSection
+            kind="ais"
+            tab={drawerTab}
+            prefill={watchPrefill}
+            alertRefreshTick={trackerAlertTick}
+            activePlaybackId={playbackTrack?.target_id ?? null}
+            onPlayTrack={(tid, hrs) => void handlePlayTrack(tid, hrs)}
+            onSelectTarget={(tid) => {
+              const found = snapshot.vessels.find(
+                (v) => v.mmsi === tid || v.shipname?.toUpperCase() === tid.toUpperCase()
+              );
+              if (found) {
+                setDrawerTab('live');
+                handleSelectRow(found);
+              }
+            }}
+          />
+          {coachNode}
+        </>
+      ) : (
+        <>
       {selectedVessel && (
         <div className="p-4 border-b border-[#ededed]/[0.08] bg-[#19191b] shrink-0 space-y-3 max-h-[55%] overflow-y-auto">
           {/* Vessel Photo Header */}
@@ -438,6 +648,25 @@ export const AisView: React.FC<AisViewProps> = ({
               </span>
             </div>
           </div>
+
+          <div className="grid grid-cols-2 gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => handleWatchVessel(selectedVessel)}
+              className="h-7 px-2.5 rounded-[7px] bg-[#232325] hover:bg-[#2c2c30] border border-[#ededed]/[0.1] text-[12px] text-[#ededed] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Bell className="w-3.5 h-3.5 text-[#38a3b8]" />
+              <span>Watch alerts</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePlayTrack(selectedVessel.mmsi, 24)}
+              className="h-7 px-2.5 rounded-[7px] bg-[#232325] hover:bg-[#2c2c30] border border-[#ededed]/[0.1] text-[12px] text-[#ededed] flex items-center justify-center gap-1.5 cursor-pointer"
+            >
+              <Play className="w-3.5 h-3.5 text-[#4cc38a]" />
+              <span>Play route</span>
+            </button>
+          </div>
         </div>
       )}
 
@@ -449,15 +678,6 @@ export const AisView: React.FC<AisViewProps> = ({
           placeholder="Filter vessel, MMSI, or destination"
           className="flex-1 min-w-0 h-8 px-3 rounded-xl bg-[var(--hk-surface)] border border-[var(--hk-border)] text-[13px] text-[var(--hk-text)] placeholder-[var(--hk-text-muted)] focus:outline-none focus:border-[var(--hk-accent)]"
         />
-        <button
-          type="button"
-          onClick={() => setDesktopDrawerOpen(false)}
-          className="hidden md:flex w-8 h-8 rounded-xl bg-[var(--hk-surface)] hover:bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] items-center justify-center text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] cursor-pointer shrink-0"
-          title="Collapse vessels drawer"
-          aria-label="Collapse vessels drawer"
-        >
-          <X className="w-4 h-4 stroke-[1.5]" />
-        </button>
       </div>
 
       <div className="flex-1 overflow-y-auto divide-y divide-[#ededed]/[0.06]">
@@ -508,6 +728,8 @@ export const AisView: React.FC<AisViewProps> = ({
         )}
       </div>
       {coachNode}
+        </>
+      )}
     </>
   );
 
@@ -626,13 +848,31 @@ export const AisView: React.FC<AisViewProps> = ({
           <span>{snapshot.vessel_count}</span>
         </button>
 
-        {(gpsNotice || mapFallbackNotice) && (
+        {(gpsNotice || mapFallbackNotice || playbackMsg) && (
           <div className="absolute top-14 left-14 z-[500] max-w-sm px-3.5 py-2 rounded-xl hk-glass-panel text-[12px] text-[var(--hk-text)]">
-            {gpsNotice || mapFallbackNotice}
+            {gpsNotice || mapFallbackNotice || playbackMsg}
           </div>
         )}
 
-        {!isRunning && (
+        {playbackTrack && (
+          <RoutePlaybackBar
+            track={playbackTrack}
+            cursorIndex={playbackIdx}
+            playing={playbackPlaying}
+            speedMult={playbackSpeed}
+            follow={playbackFollow}
+            onTogglePlay={() => setPlaybackPlaying((p) => !p)}
+            onSeek={setPlaybackIdx}
+            onChangeSpeed={setPlaybackSpeed}
+            onToggleFollow={() => setPlaybackFollow((f) => !f)}
+            onClose={() => {
+              setPlaybackPlaying(false);
+              setPlaybackTrack(null);
+            }}
+          />
+        )}
+
+        {!isRunning && !playbackTrack && (
           <div className="absolute inset-0 z-[450] bg-[#0f0f10]/35 flex items-center justify-center p-6 pointer-events-none">
             <div className="pointer-events-auto max-w-sm p-5 rounded-2xl hk-glass-panel space-y-3">
               <div className="flex items-center gap-2 text-[14px] font-medium text-[var(--hk-text)]">

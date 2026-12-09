@@ -245,3 +245,76 @@ export interface GpsSnapshot {
   l1_spectrum: number[];
   satellites: GpsSatellite[];
 }
+
+export type TrackKind = 'adsb' | 'ais';
+
+export interface WatchRule {
+  id: string;
+  kind: TrackKind;
+  target_id: string;
+  label: string;
+  enabled: boolean;
+  alert_on_move: boolean;
+  alert_on_stop: boolean;
+  alert_on_appear: boolean;
+  move_speed_kt: number;
+  min_alt_ft: number | null;
+  max_alt_ft: number | null;
+  min_speed_kt: number | null;
+  max_speed_kt: number | null;
+  max_dist_nm: number | null;
+  webhook_url: string;
+  created_at: number;
+}
+
+export interface AlertEvent {
+  id: number;
+  rule_id: string;
+  kind: TrackKind;
+  target_id: string;
+  target_name: string;
+  event_type: string;
+  message: string;
+  ts: number;
+  lat: number | null;
+  lon: number | null;
+  acknowledged: boolean;
+}
+
+export interface RecordedTrackSummary {
+  kind: TrackKind;
+  target_id: string;
+  name: string;
+  sublabel: string;
+  first_seen: number;
+  last_seen: number;
+  point_count: number;
+  last_lat: number | null;
+  last_lon: number | null;
+  last_speed_kt: number | null;
+  last_alt_ft: number | null;
+  last_heading: number | null;
+  last_status: string | null;
+  watched: boolean;
+}
+
+export interface TrackPoint {
+  ts: number;
+  lat: number;
+  lon: number;
+  alt_ft: number | null;
+  speed_kt: number | null;
+  heading_deg: number | null;
+  vrate_fpm: number | null;
+  status_text: string | null;
+  squawk: string | null;
+}
+
+export interface RecordedTrackDetail {
+  kind: TrackKind;
+  target_id: string;
+  name: string;
+  sublabel: string;
+  total_points: number;
+  points: TrackPoint[];
+}

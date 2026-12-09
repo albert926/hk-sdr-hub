@@ -27,6 +27,7 @@ from backend.gps_service import GpsService
 from backend.hardware_manager import HardwareManager
 from backend.host_relay_client import HostRelayClient
 from backend.radio_service import RadioService, set_bias_t_hardware
+from backend.tracker_service import TrackerService
 
 
 class ModeStartRequest(BaseModel):
@@ -76,6 +77,29 @@ adsb = AdsbService(on_error=_handle_decoder_error)
 ais = AisService(on_error=_handle_decoder_error)
 radio = RadioService(on_error=_handle_decoder_error)
 gps = GpsService(on_error=_handle_decoder_error)
+tracker = TrackerService()
+_tracker_queues: set[asyncio.Queue[Dict[str, Any]]] = set()
+
+
+def _publish_tracker_events(events: List[Dict[str, Any]]) -> None:
+    if not events:
+        return
+    for ev in events:
+        public_ev = {k: v for k, v in ev.items() if k != "webhook_url"}
+        for q in list(_tracker_queues):
+            if q.full():
+                try:
+                    q.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                q.put_nowait(public_ev)
+            except asyncio.QueueFull:
+                pass
+    try:
+        asyncio.get_running_loop().create_task(tracker.fire_webhooks(events))
+    except RuntimeError:
+        pass
 
 hw.register_stop_callback("adsb", adsb.stop)
 hw.register_stop_callback("ais", ais.stop)
@@ -97,6 +121,15 @@ async def _status_monitor_loop() -> None:
 async def lifespan(_: FastAPI):
     hw.refresh_probe()
     monitor = asyncio.create_task(_status_monitor_loop())
+
+    async def _track_adsb(snap: Dict[str, Any]) -> None:
+        _publish_tracker_events(tracker.ingest_adsb(snap))
+
+    async def _track_ais(snap: Dict[str, Any]) -> None:
+        _publish_tracker_events(tracker.ingest_ais(snap))
+
+    adsb.subscribe(_track_adsb)
+    ais.subscribe(_track_ais)
     relay_url = os.environ.get("HK_SDR_RELAY_URL", "").strip()
     relay_client: Optional[HostRelayClient] = None
     if relay_url:
@@ -114,6 +147,8 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        adsb.unsubscribe(_track_adsb)
+        ais.unsubscribe(_track_ais)
         if relay_client is not None:
             await relay_client.stop()
         monitor.cancel()
@@ -488,6 +523,93 @@ async def get_vessel_enrichment(
     return await enrich_vessel(mmsi=mmsi, shipname=shipname, imo=imo)
 
 
+@app.get("/api/tracker/rules")
+async def get_tracker_rules(kind: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        return {"rules": tracker.list_rules(kind=kind)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/tracker/rules")
+async def upsert_tracker_rule(payload: Dict[str, Any]) -> Dict[str, Any]:
+    try:
+        return {"rule": tracker.upsert_rule(payload)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/tracker/rules/{rule_id}")
+async def delete_tracker_rule(rule_id: str) -> Dict[str, Any]:
+    return {"deleted": tracker.delete_rule(rule_id)}
+
+
+@app.get("/api/tracker/alerts")
+async def get_tracker_alerts(kind: Optional[str] = None, limit: int = 100) -> Dict[str, Any]:
+    try:
+        return {"alerts": tracker.list_alerts(kind=kind, limit=limit)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/tracker/alerts/ack")
+async def ack_tracker_alerts(kind: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        tracker.ack_alerts(kind=kind)
+        return {"ok": True}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/tracker/alerts")
+async def clear_tracker_alerts(kind: Optional[str] = None) -> Dict[str, Any]:
+    try:
+        tracker.clear_alerts(kind=kind)
+        return {"ok": True}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/tracker/tracks")
+async def get_tracker_tracks(
+    kind: Optional[str] = None,
+    watched_only: bool = False,
+    since_hours: float = 24.0,
+    limit: int = 100,
+) -> Dict[str, Any]:
+    try:
+        return {
+            "tracks": tracker.list_tracks(
+                kind=kind,
+                watched_only=watched_only,
+                since_hours=since_hours,
+                limit=limit,
+            )
+        }
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.get("/api/tracker/tracks/{kind}/{target_id}")
+async def get_tracker_track_points(
+    kind: str,
+    target_id: str,
+    since_hours: float = 24.0,
+) -> Dict[str, Any]:
+    try:
+        return tracker.get_track_points(kind=kind, target_id=target_id, since_hours=since_hours)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/tracker/tracks/{kind}/{target_id}")
+async def delete_tracker_track(kind: str, target_id: str) -> Dict[str, Any]:
+    try:
+        return {"deleted": tracker.delete_track(kind=kind, target_id=target_id)}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
 @app.websocket("/ws/status")
 async def ws_status(websocket: WebSocket) -> None:
     await websocket.accept()
@@ -654,6 +776,21 @@ async def ws_audio(websocket: WebSocket) -> None:
         pass
     finally:
         radio.unsubscribe(on_bin, on_meta)
+
+
+@app.websocket("/ws/tracker")
+async def ws_tracker(websocket: WebSocket) -> None:
+    await websocket.accept()
+    q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=32)
+    _tracker_queues.add(q)
+    try:
+        while True:
+            ev = await q.get()
+            await websocket.send_text(json.dumps(ev))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        _tracker_queues.discard(q)
 
 
 if FRONTEND_DIST.exists():

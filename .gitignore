@@ -10,3 +10,4 @@ unslop/
 tmp/
 *.log
 .hk_sdr_host_password
+data/
