@@ -731,12 +731,26 @@ class TrackerService:
 
         # Identity details
         identity_parts: List[str] = []
+        route_str: Optional[str] = None
         if is_adsb:
             operator = enr.get("operator")
             ac_type = enr.get("aircraft_type") or enr.get("icao_type")
             reg = enr.get("registration")
             country = enr.get("country")
             route = enr.get("route")
+            if isinstance(route, dict):
+                o_code = str(route.get("origin_iata") or route.get("origin_icao") or "").strip()
+                d_code = str(route.get("dest_iata") or route.get("dest_icao") or "").strip()
+                o_city = str(route.get("origin_city") or "").strip()
+                d_city = str(route.get("dest_city") or "").strip()
+                if o_code or d_code:
+                    route_str = f"{o_code or '?'} → {d_code or '?'}"
+                    if o_city and d_city:
+                        route_str += f" ({o_city} → {d_city})"
+                elif o_city or d_city:
+                    route_str = f"{o_city or '?'} → {d_city or '?'}"
+            elif isinstance(route, str) and route.strip():
+                route_str = route.strip()
             if operator:
                 identity_parts.append(str(operator))
             if ac_type:
@@ -745,8 +759,6 @@ class TrackerService:
                 identity_parts.append(str(reg))
             if country:
                 identity_parts.append(str(country))
-            if route:
-                identity_parts.append(f"Route {route}")
             if not identity_parts or target_name.upper() != target_id.upper():
                 identity_parts.append(f"ICAO {target_id}")
         else:
@@ -824,6 +836,8 @@ class TrackerService:
             text_lines.append(str(ev["message"]))
         if identity_parts:
             text_lines.append(" · ".join(identity_parts))
+        if route_str:
+            text_lines.append(f"🛫 {route_str}")
         if telem_parts:
             text_lines.append(" · ".join(telem_parts))
         meta_line = f"📍 {pos_str} · 🕒 {hkt_str}" if pos_str else f"🕒 {hkt_str}"
@@ -831,41 +845,37 @@ class TrackerService:
         text_lines.append(" · ".join(f"[{lbl}]({href})" for lbl, href in links))
         if photo_url:
             credit_txt = f" (© {photo_credit})" if photo_credit else ""
-            text_lines.append(f"📷 Photo{credit_txt}: {photo_url}")
+            text_lines.append(f"📷 Photo{credit_txt}: {photo_link}")
         plain_text = "\n".join(text_lines)
 
         # Matrix-safe HTML (Hookshot renders this as formatted_body)
         esc = html.escape
-        html_parts = [f"<h4>{esc(title)}</h4>"]
+        html_lines = [f"<b>{esc(title)}</b>"]
         if event_type != "appeared" and ev.get("message"):
-            html_parts.append(f"<p>{esc(str(ev['message']))}</p>")
+            html_lines.append(esc(str(ev["message"])))
         if identity_parts:
-            html_parts.append(f"<p><b>{' · '.join(esc(p) for p in identity_parts)}</b></p>")
+            html_lines.append(" · ".join(esc(p) for p in identity_parts))
+        if route_str:
+            html_lines.append(f"🛫 <b>{esc(route_str)}</b>")
         if telem_parts:
-            html_parts.append(f"<p><code>{' · '.join(esc(p) for p in telem_parts)}</code></p>")
+            html_lines.append(f"<code>{' · '.join(esc(p) for p in telem_parts)}</code>")
         if pos_str:
-            html_parts.append(f"<p>📍 <code>{esc(pos_str)}</code> · 🕒 {esc(hkt_str)}</p>")
+            html_lines.append(f"📍 <code>{esc(pos_str)}</code> · 🕒 {esc(hkt_str)}")
         else:
-            html_parts.append(f"<p>🕒 {esc(hkt_str)}</p>")
-        links_html = " · ".join(f'<a href="{esc(href, quote=True)}">{esc(lbl)}</a>' for lbl, href in links)
-        html_parts.append(f"<p>{links_html}</p>")
+            html_lines.append(f"🕒 {esc(hkt_str)}")
+        link_items = [f'<a href="{esc(href, quote=True)}">{esc(lbl)}</a>' for lbl, href in links]
         if photo_url:
-            img_tag = (
-                f'<a href="{esc(str(photo_link), quote=True)}">'
-                f'<img src="{esc(str(photo_url), quote=True)}" alt="{esc(target_name)}" width="360" />'
-                f"</a>"
-            )
-            credit_html = (
-                f'<br/><sub>📷 <a href="{esc(str(photo_link), quote=True)}">{esc(str(photo_credit))}</a></sub>'
-                if photo_credit
-                else f'<br/><sub>📷 <a href="{esc(str(photo_link), quote=True)}">View photo</a></sub>'
-            )
-            html_parts.append(f"<p>{img_tag}{credit_html}</p>")
+            photo_lbl = f"📷 Photo ({photo_credit})" if photo_credit else "📷 Photo"
+            link_items.append(f'<a href="{esc(str(photo_link), quote=True)}">{esc(photo_lbl)}</a>')
+        html_lines.append(" · ".join(link_items))
+        html_body = "<br/>".join(html_lines)
 
         # Discord embed fields
         discord_fields: List[Dict[str, Any]] = []
         if identity_parts:
             discord_fields.append({"name": "Identity", "value": " · ".join(identity_parts), "inline": False})
+        if route_str:
+            discord_fields.append({"name": "Route", "value": route_str, "inline": False})
         if telem_parts:
             discord_fields.append({"name": "Telemetry", "value": " · ".join(telem_parts), "inline": False})
         if pos_str:
@@ -886,7 +896,7 @@ class TrackerService:
             "username": username,
             "title": title,
             "text": plain_text,
-            "html": "".join(html_parts),
+            "html": html_body,
             "photo_url": photo_url,
             "discord_embed": embed,
         }
@@ -944,7 +954,6 @@ class TrackerService:
                         await client.post(
                             url,
                             json={
-                                "username": fmt["username"],
                                 "text": fmt["text"],
                                 "html": fmt["html"],
                             },
