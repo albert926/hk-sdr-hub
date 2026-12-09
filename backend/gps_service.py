@@ -62,7 +62,7 @@ _PRN_FFT_CONJ: Dict[int, np.ndarray] = {
 def acquire_gps_prns(iq: np.ndarray, sample_rate: int = GPS_SAMPLE_RATE, eco_mode: bool = False) -> Dict[str, Any]:
     """Run FFT parallel code-phase search across PRNs 1..32 on 1575.42 MHz IQ samples."""
     epoch_len = 2048
-    n_epochs = min(4 if eco_mode else 8, iq.size // epoch_len)
+    n_epochs = min(8 if eco_mode else 16, iq.size // epoch_len)
     if n_epochs < 1:
         raise ValueError("Insufficient IQ samples for GPS C/A acquisition")
 
@@ -85,10 +85,15 @@ def acquire_gps_prns(iq: np.ndarray, sample_rate: int = GPS_SAMPLE_RATE, eco_mod
         carrier = np.exp(-1j * 2.0 * math.pi * float(f_d) * t)
         doppler_ffts.append(np.fft.fft(epoch_slices * carrier, axis=1))
 
+    # Calibrated CFAR + peak-to-second-peak thresholds to reject thermal-noise false positives
+    ratio_threshold = 4.2 if eco_mode else 3.8
+    p2_threshold = 1.55
+
     satellites: List[Dict[str, Any]] = []
     for prn in range(1, 33):
         prn_conj = _PRN_FFT_CONJ[prn]
         best_metric = 0.0
+        best_p2 = 0.0
         best_doppler = 0
         best_phase = 0
 
@@ -104,14 +109,19 @@ def acquire_gps_prns(iq: np.ndarray, sample_rate: int = GPS_SAMPLE_RATE, eco_mod
                 best_metric = ratio
                 best_doppler = int(f_d)
                 best_phase = peak_idx
+                # Compute peak-to-second-peak ratio excluding +/- 4 samples around the main peak
+                mask = np.ones(epoch_len, dtype=bool)
+                for off in range(-4, 5):
+                    mask[(peak_idx + off) % epoch_len] = False
+                sec_val = float(np.max(metric_vec[mask]) + 1e-12)
+                best_p2 = peak_val / sec_val
 
-        # Detection threshold for non-coherent sum of 4-8 epochs
-        threshold = 3.6 if eco_mode else 3.2
-        detected = best_metric >= threshold
+        detected = (best_metric >= ratio_threshold) and (best_p2 >= p2_threshold)
         satellites.append(
             {
                 "prn": prn,
                 "snr_ratio": round(best_metric, 2),
+                "peak_to_second": round(best_p2, 2),
                 "doppler_hz": best_doppler,
                 "code_phase": best_phase,
                 "detected": detected,

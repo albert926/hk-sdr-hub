@@ -1612,12 +1612,14 @@ export async function acquireGpsL1Snapshot(
   const prodRe = new Float32Array(epochLen);
   const prodIm = new Float32Array(epochLen);
   const metricVec = new Float32Array(epochLen);
-  const threshold = ecoMode ? 3.6 : 3.2;
+  const threshold = ecoMode ? 4.2 : 3.8;
+  const p2Threshold = 1.55;
   const satellites: GpsSatellite[] = [];
 
   for (let prn = 1; prn <= 32; prn++) {
     const conj = PRN_FFT_CONJ.get(prn)!;
     let bestMetric = 0;
+    let bestP2 = 0;
     let bestDoppler = 0;
     let bestPhase = 0;
 
@@ -1641,6 +1643,7 @@ export async function acquireGpsL1Snapshot(
       let sumVal = 0;
       for (let k = 0; k < epochLen; k++) {
         const v = metricVec[k] / nEpochs;
+        metricVec[k] = v;
         sumVal += v;
         if (v > peakVal) {
           peakVal = v;
@@ -1653,6 +1656,14 @@ export async function acquireGpsL1Snapshot(
         bestMetric = ratio;
         bestDoppler = dopplers[d];
         bestPhase = peakIdx;
+        let secVal = 1e-12;
+        for (let k = 0; k < epochLen; k++) {
+          const dist = Math.min(Math.abs(k - peakIdx), epochLen - Math.abs(k - peakIdx));
+          if (dist > 4 && metricVec[k] > secVal) {
+            secVal = metricVec[k];
+          }
+        }
+        bestP2 = peakVal / secVal;
       }
     }
 
@@ -1661,7 +1672,7 @@ export async function acquireGpsL1Snapshot(
       snr_ratio: Math.round(bestMetric * 100) / 100,
       doppler_hz: bestDoppler,
       code_phase: bestPhase,
-      detected: bestMetric >= threshold,
+      detected: bestMetric >= threshold && bestP2 >= p2Threshold,
     });
 
     if (prn % 4 === 0) {

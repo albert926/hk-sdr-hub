@@ -117,6 +117,11 @@ def test_gps_l1_prn_acquisition_math() -> None:
     assert abs(prn7["doppler_hz"] - 1500) <= 500
     assert prn7["code_phase"] == 320
 
+    # Pure thermal noise must produce zero false-positive satellite detections
+    pure_noise = (rng.normal(0, 0.01, 41000) + 1j * rng.normal(0, 0.01, 41000)).astype(np.complex64)
+    noise_res = acquire_gps_prns(pure_noise, GPS_SAMPLE_RATE, eco_mode=False)
+    assert noise_res["detected_count"] == 0
+
 
 def test_adsb_and_ais_parsers() -> None:
     adsb = AdsbService(on_error=lambda _: None)

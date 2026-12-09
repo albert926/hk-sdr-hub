@@ -350,33 +350,46 @@ def _is_public_ip(ip_str: Optional[str]) -> bool:
 async def lookup_ip_location(client_ip: Optional[str] = None) -> Optional[Dict[str, Any]]:
     """Best-effort approximate location lookup via public IP when browser GPS is unavailable."""
     ip_arg = client_ip.strip() if _is_public_ip(client_ip) else ""
-    urls = [
-        f"https://ipwho.is/{ip_arg}" if ip_arg else "https://ipwho.is/",
-        f"https://ipapi.co/{ip_arg}/json/" if ip_arg else "https://ipapi.co/json/",
+    providers = [
+        ("ipinfo", f"https://ipinfo.io/{ip_arg}/json" if ip_arg else "https://ipinfo.io/json", {}),
+        (
+            "cloudflare",
+            "https://speed.cloudflare.com/meta",
+            {"Referer": "https://speed.cloudflare.com/"},
+        ),
+        ("ipwho", f"https://ipwho.is/{ip_arg}" if ip_arg else "https://ipwho.is/", {}),
     ]
     async with httpx.AsyncClient(
         timeout=httpx.Timeout(4.5),
         headers={"User-Agent": USER_AGENT},
         follow_redirects=True,
     ) as client:
-        for url in urls:
+        for kind, url, extra_headers in providers:
             try:
-                resp = await client.get(url)
+                resp = await client.get(url, headers=extra_headers)
                 if resp.status_code != 200:
                     continue
                 data = resp.json()
-                if not isinstance(data, dict):
+                if not isinstance(data, dict) or not data:
                     continue
                 if data.get("success") is False or data.get("error"):
                     continue
-                lat = data.get("latitude")
-                lon = data.get("longitude")
-                if lat is None or lon is None:
+
+                lat_f: Optional[float] = None
+                lon_f: Optional[float] = None
+                if kind == "ipinfo" and isinstance(data.get("loc"), str) and "," in data["loc"]:
+                    parts = data["loc"].split(",", 1)
+                    lat_f = float(parts[0].strip())
+                    lon_f = float(parts[1].strip())
+                elif data.get("latitude") is not None and data.get("longitude") is not None:
+                    lat_f = float(data["latitude"])
+                    lon_f = float(data["longitude"])
+
+                if lat_f is None or lon_f is None:
                     continue
-                lat_f = float(lat)
-                lon_f = float(lon)
                 if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
                     continue
+
                 city = str(data.get("city") or "").strip()
                 region = str(data.get("region") or "").strip()
                 country = str(data.get("country") or data.get("country_name") or "").strip()

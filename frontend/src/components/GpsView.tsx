@@ -7,6 +7,7 @@ import {
   MapPin,
   RefreshCw,
   Satellite,
+  Search,
 } from 'lucide-react';
 import { mountBaseMapLayer } from '../mapLayerHelper';
 import { MAP_STYLES, MapStyleId, getMapStyle } from '../mapStyles';
@@ -86,6 +87,9 @@ export const GpsView: React.FC<GpsViewProps> = ({
   const [latInput, setLatInput] = useState<string>(userLat.toFixed(5));
   const [lonInput, setLonInput] = useState<string>(userLon.toFixed(5));
   const [coordError, setCoordError] = useState<string | null>(null);
+  const [placeQuery, setPlaceQuery] = useState<string>('');
+  const [placeSearching, setPlaceSearching] = useState<boolean>(false);
+  const [placeFeedback, setPlaceFeedback] = useState<string | null>(null);
 
   useEffect(() => {
     setLatInput(userLat.toFixed(5));
@@ -225,6 +229,38 @@ export const GpsView: React.FC<GpsViewProps> = ({
     onSetManualLocation(parsedLat, parsedLon);
   };
 
+  const handleSearchPlace = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = placeQuery.trim();
+    if (!q) return;
+    setPlaceSearching(true);
+    setPlaceFeedback(null);
+    try {
+      const resp = await fetch(
+        `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(q)}&format=json&limit=1`
+      );
+      if (!resp.ok) throw new Error('Search unavailable');
+      const items = (await resp.json()) as Array<{ lat: string; lon: string; display_name?: string }>;
+      if (!items.length) {
+        setPlaceFeedback('No matching place found.');
+        return;
+      }
+      const lat = Number(items[0].lat);
+      const lon = Number(items[0].lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lon)) {
+        setPlaceFeedback('Invalid coordinates returned.');
+        return;
+      }
+      onSetManualLocation(lat, lon);
+      const shortName = (items[0].display_name || q).split(',').slice(0, 2).join(', ');
+      setPlaceFeedback(`Pinned: ${shortName}`);
+    } catch {
+      setPlaceFeedback('Place search failed — click the map directly to pin.');
+    } finally {
+      setPlaceSearching(false);
+    }
+  };
+
   return (
     <div className="flex-1 min-h-0 flex flex-col md:flex-row overflow-hidden">
       {/* Main GPS Map + L1 PRN Acquisition Surface */}
@@ -362,7 +398,7 @@ export const GpsView: React.FC<GpsViewProps> = ({
         <div className="p-4 rounded-[12px] bg-[#141415] border border-[#ededed]/[0.08] space-y-3">
           <div className="flex items-center justify-between text-[12px]">
             <span className="font-medium text-[#ededed]">PRN 1–32 code-phase correlation peak/mean ratio</span>
-            <span className="font-mono-num text-[#85858b]">Detection threshold: 3.2x</span>
+            <span className="font-mono-num text-[#85858b]">Threshold: 3.8x + 1.55x peak/2nd</span>
           </div>
 
           <div className="h-36 px-2 py-2 rounded-[8px] bg-[#0f0f10] border border-[#ededed]/[0.06] flex items-end gap-1">
@@ -453,6 +489,29 @@ export const GpsView: React.FC<GpsViewProps> = ({
               <span className="text-[#38a3b8]">{formatLocationSource(locationSource)}</span>
             </div>
           </div>
+
+          {/* Search place / district via OpenStreetMap Nominatim */}
+          <form onSubmit={(e) => void handleSearchPlace(e)} className="p-3 rounded-[10px] bg-[#19191b] border border-[#ededed]/[0.08] space-y-2">
+            <div className="text-[12px] font-medium text-[#ededed]">Search place or district</div>
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                placeholder="e.g. Aberdeen, Central, Sha Tin"
+                value={placeQuery}
+                onChange={(e) => setPlaceQuery(e.target.value)}
+                className="flex-1 min-w-0 h-8 px-2.5 rounded-[6px] bg-[#0f0f10] border border-[#ededed]/[0.1] text-[12px] text-[#ededed] placeholder:text-[#6e6e73] focus:outline-none focus:border-[#38a3b8]"
+              />
+              <button
+                type="submit"
+                disabled={placeSearching}
+                className="h-8 px-2.5 rounded-[6px] bg-[#232325] hover:bg-[#2c2c30] border border-[#ededed]/[0.1] text-[#ededed] flex items-center justify-center cursor-pointer disabled:opacity-60"
+                title="Search place"
+              >
+                <Search className="w-3.5 h-3.5 text-[#38a3b8]" />
+              </button>
+            </div>
+            {placeFeedback && <div className="text-[11px] text-[#a1a1a6] truncate">{placeFeedback}</div>}
+          </form>
 
           {/* Manual coordinate entry */}
           <form onSubmit={handleApplyCoords} className="p-3 rounded-[10px] bg-[#19191b] border border-[#ededed]/[0.08] space-y-2">
