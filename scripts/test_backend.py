@@ -330,3 +330,32 @@ def test_relay_hub_host_and_client_flow() -> None:
             hub.latest_status = None
 
     asyncio.run(_run_scan_check())
+
+
+def test_gps_capture_uses_sync_mode_and_relay_offline_location() -> None:
+    from backend.gps_service import build_gps_capture_args
+    from backend.relay_server import app as relay_app, hub
+
+    args = build_gps_capture_args(gain_db=38.0)
+    assert "-S" in args
+    assert "-D" not in args
+    assert "1575420000" in args
+
+    hub.host_ws = None
+    hub.latest_status = None
+    client = TestClient(relay_app)
+    res = client.post(
+        "/api/location",
+        json={"lat": 22.2819, "lon": 114.1581, "source": "manual_map"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["status"]["user_lat"] == 22.2819
+    assert body["status"]["user_lon"] == 114.1581
+    assert body["status"]["location_source"] == "manual_map"
+    assert len(body["fm_networks"]) >= 14
+
+    # Reset hub back to default for any subsequent tests
+    hub.user_lat = 22.3193
+    hub.user_lon = 114.1694
+    hub.location_source = "default_hk"

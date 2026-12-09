@@ -75,6 +75,7 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
   const aircraftLayerRef = useRef<L.LayerGroup | null>(null);
   const trailLayerRef = useRef<L.LayerGroup | null>(null);
   const refLayerRef = useRef<L.LayerGroup | null>(null);
+  const prevUserCoordRef = useRef<string>('');
 
   const [selectedHex, setSelectedHex] = useState<string | null>(null);
   const [enrichment, setEnrichment] = useState<AircraftEnrichment | null>(null);
@@ -245,6 +246,12 @@ export const AdsbView: React.FC<AdsbViewProps> = ({
         className: 'hk-marker-tooltip',
       })
       .addTo(refLayer);
+
+    const coordKey = `${userLat.toFixed(5)},${userLon.toFixed(5)}`;
+    if (prevUserCoordRef.current && prevUserCoordRef.current !== coordKey) {
+      mapRef.current?.panTo(center, { animate: true });
+    }
+    prevUserCoordRef.current = coordKey;
   }, [userLat, userLon, showRings]);
 
   useEffect(() => {

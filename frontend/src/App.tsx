@@ -91,6 +91,20 @@ export const App: React.FC = () => {
   const [scanningFm, setScanningFm] = useState(false);
   const [gpsBusy, setGpsBusy] = useState(false);
   const [gpsNotice, setGpsNotice] = useState<string | null>(null);
+  const [locationAccuracyM, setLocationAccuracyM] = useState<number | null>(() => {
+    try {
+      const raw = localStorage.getItem('hk_sdr_user_location');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { accuracy_m?: number };
+        if (typeof parsed.accuracy_m === 'number' && Number.isFinite(parsed.accuracy_m)) {
+          return parsed.accuracy_m;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  });
 
   const [audioMeta, setAudioMeta] = useState<AudioMeta>(EMPTY_AUDIO_META);
   const [audioConnected, setAudioConnected] = useState(false);
@@ -166,6 +180,45 @@ export const App: React.FC = () => {
         setGainDraft(s.gain_db);
         if (s.mode === 'ais' || s.mode === 'radio' || s.mode === 'adsb' || s.mode === 'gps') {
           setViewMode(s.mode);
+        }
+        // Restore saved user location if backend is still at the default Hong Kong center
+        if (s.location_source === 'default_hk') {
+          try {
+            const savedRaw = localStorage.getItem('hk_sdr_user_location');
+            if (savedRaw) {
+              const saved = JSON.parse(savedRaw) as {
+                lat?: number;
+                lon?: number;
+                source?: string;
+                accuracy_m?: number | null;
+              };
+              if (
+                typeof saved.lat === 'number' &&
+                typeof saved.lon === 'number' &&
+                Number.isFinite(saved.lat) &&
+                Number.isFinite(saved.lon)
+              ) {
+                const src = saved.source || 'saved_local';
+                setStatus((prev) =>
+                  prev
+                    ? { ...prev, user_lat: saved.lat!, user_lon: saved.lon!, location_source: src }
+                    : prev
+                );
+                if (typeof saved.accuracy_m === 'number') {
+                  setLocationAccuracyM(saved.accuracy_m);
+                }
+                void api
+                  .setLocation(saved.lat, saved.lon, src)
+                  .then((res) => {
+                    setStatus(res.status);
+                    setFmNetworks(res.fm_networks);
+                  })
+                  .catch(() => {});
+              }
+            }
+          } catch {
+            // ignore corrupted storage
+          }
         }
       })
       .catch(() => {});
@@ -463,47 +516,150 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleLocateDevice = () => {
-    if (!navigator.geolocation) {
-      setGpsNotice('Browser geolocation unavailable; using Hong Kong center.');
-      window.setTimeout(() => setGpsNotice(null), 4000);
-      return;
-    }
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        try {
-          if (isLocalBrowserHost && browserHostRef.current) {
-            const res = await browserHostRef.current.executeLocalCommand<{ status: HardwareStatus }>(
-              '/api/location',
-              { lat: pos.coords.latitude, lon: pos.coords.longitude, source: 'device_gps' }
-            );
-            setStatus(res.status);
-            setFmNetworks((prev) =>
-              rankFmNetworksLocal(
-                prev,
-                pos.coords.latitude,
-                pos.coords.longitude,
-                measuredFmDbRef.current
-              )
-            );
-          } else {
-            const res = await api.setLocation(pos.coords.latitude, pos.coords.longitude, 'device_gps');
-            setStatus(res.status);
-            setFmNetworks(res.fm_networks);
-          }
-          setGpsNotice(
-            `Map synced to device GPS (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)})`
+  const showGpsNotice = useCallback((msg: string, durationMs = 4500) => {
+    setGpsNotice(msg);
+    window.setTimeout(() => {
+      setGpsNotice((prev) => (prev === msg ? null : prev));
+    }, durationMs);
+  }, []);
+
+  const applyLocation = useCallback(
+    async (
+      lat: number,
+      lon: number,
+      source: string,
+      accuracyM: number | null = null,
+      noticeText?: string
+    ) => {
+      const clampedLat = Math.max(-90, Math.min(90, Number(lat.toFixed(5))));
+      const clampedLon = Math.max(-180, Math.min(180, Number(lon.toFixed(5))));
+      setLocationAccuracyM(accuracyM);
+      try {
+        localStorage.setItem(
+          'hk_sdr_user_location',
+          JSON.stringify({ lat: clampedLat, lon: clampedLon, source, accuracy_m: accuracyM })
+        );
+      } catch {
+        // ignore storage quota errors
+      }
+      // Optimistically update local status & FM ranking immediately so UI never stays stuck on default
+      setStatus((prev) =>
+        prev
+          ? {
+              ...prev,
+              user_lat: clampedLat,
+              user_lon: clampedLon,
+              location_source: source,
+            }
+          : prev
+      );
+      setFmNetworks((prev) =>
+        rankFmNetworksLocal(prev, clampedLat, clampedLon, measuredFmDbRef.current)
+      );
+
+      try {
+        if (isLocalBrowserHost && browserHostRef.current) {
+          const res = await browserHostRef.current.executeLocalCommand<{ status: HardwareStatus }>(
+            '/api/location',
+            { lat: clampedLat, lon: clampedLon, source }
           );
-          window.setTimeout(() => setGpsNotice(null), 4000);
-        } catch {
-          // ignore
+          setStatus(res.status);
+        } else {
+          const res = await api.setLocation(clampedLat, clampedLon, source);
+          setStatus(res.status);
+          if (res.fm_networks) setFmNetworks(res.fm_networks);
         }
-      },
-      (err) => {
-        setGpsNotice(`Device GPS denied or unavailable (${err.message})`);
-        window.setTimeout(() => setGpsNotice(null), 4500);
-      },
-      { enableHighAccuracy: true, timeout: 8000 }
+      } catch {
+        // Keep optimistic local location even if backend/relay is temporarily unreachable
+      }
+
+      if (noticeText) {
+        showGpsNotice(noticeText, 4500);
+      }
+    },
+    [isLocalBrowserHost, showGpsNotice]
+  );
+
+  const handleLocateDevice = () => {
+    const getPos = (options: PositionOptions) =>
+      new Promise<GeolocationPosition>((resolve, reject) => {
+        navigator.geolocation.getCurrentPosition(resolve, reject, options);
+      });
+
+    const fallbackToIp = async (reason?: string) => {
+      try {
+        const ipLoc = await api.getIpLocation();
+        const label = ipLoc.label ? ` (${ipLoc.label})` : '';
+        await applyLocation(
+          ipLoc.lat,
+          ipLoc.lon,
+          'ip_geo',
+          ipLoc.accuracy_m ?? 5000,
+          `Approximate IP location${label} — click the map to pin your exact spot`
+        );
+      } catch {
+        showGpsNotice(
+          reason
+            ? `Device GPS unavailable (${reason}) — click anywhere on the GPS map to set your location`
+            : 'Device GPS unavailable — click anywhere on the GPS map to set your location',
+          5500
+        );
+      }
+    };
+
+    setGpsNotice('Detecting device location...');
+    void (async () => {
+      if (!navigator.geolocation) {
+        await fallbackToIp('browser geolocation unsupported');
+        return;
+      }
+
+      try {
+        // 1. Try high-accuracy fix first
+        const pos = await getPos({ enableHighAccuracy: true, timeout: 6000, maximumAge: 30000 });
+        const acc = Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null;
+        await applyLocation(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          'device_gps',
+          acc,
+          `Location synced via device GPS (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}${acc ? ` · ±${acc} m` : ''})`
+        );
+        return;
+      } catch (err1) {
+        const geoErr = err1 as GeolocationPositionError;
+        // If user explicitly denied permission (code 1), skip coarse retry and try IP fallback
+        if (geoErr?.code === 1) {
+          await fallbackToIp(geoErr.message || 'permission denied');
+          return;
+        }
+      }
+
+      try {
+        // 2. Retry with Wi-Fi / network location (avoids macOS CoreLocation high-accuracy timeouts)
+        const pos = await getPos({ enableHighAccuracy: false, timeout: 10000, maximumAge: 120000 });
+        const acc = Number.isFinite(pos.coords.accuracy) ? Math.round(pos.coords.accuracy) : null;
+        await applyLocation(
+          pos.coords.latitude,
+          pos.coords.longitude,
+          'device_gps',
+          acc,
+          `Location synced via Wi-Fi/device (${pos.coords.latitude.toFixed(4)}, ${pos.coords.longitude.toFixed(4)}${acc ? ` · ±${acc} m` : ''})`
+        );
+      } catch (err2) {
+        const geoErr = err2 as GeolocationPositionError;
+        await fallbackToIp(geoErr?.message || 'position unavailable');
+      }
+    })();
+  };
+
+  const handleSetManualLocation = (lat: number, lon: number) => {
+    void applyLocation(
+      lat,
+      lon,
+      'manual_map',
+      null,
+      `Receiver pinned at ${lat.toFixed(4)}, ${lon.toFixed(4)}`
     );
   };
 
@@ -709,8 +865,11 @@ export const App: React.FC = () => {
                 status={status}
                 gps={gpsSnap}
                 scanning={gpsBusy || gpsSnap.scanning}
+                gpsNotice={gpsNotice}
+                locationAccuracyM={locationAccuracyM}
                 onStartGpsScan={() => void handleSelectMode('gps', true)}
                 onUseBrowserLocation={handleLocateDevice}
+                onSetManualLocation={handleSetManualLocation}
                 coachNode={coachNode}
               />
             )}

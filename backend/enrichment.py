@@ -333,3 +333,61 @@ async def enrich_vessel(
 
     _put_cache(_vessel_cache, cache_key, result)
     return result
+
+
+def _is_public_ip(ip_str: Optional[str]) -> bool:
+    if not ip_str:
+        return False
+    import ipaddress
+
+    try:
+        addr = ipaddress.ip_address(ip_str.strip())
+        return addr.is_global
+    except ValueError:
+        return False
+
+
+async def lookup_ip_location(client_ip: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """Best-effort approximate location lookup via public IP when browser GPS is unavailable."""
+    ip_arg = client_ip.strip() if _is_public_ip(client_ip) else ""
+    urls = [
+        f"https://ipwho.is/{ip_arg}" if ip_arg else "https://ipwho.is/",
+        f"https://ipapi.co/{ip_arg}/json/" if ip_arg else "https://ipapi.co/json/",
+    ]
+    async with httpx.AsyncClient(
+        timeout=httpx.Timeout(4.5),
+        headers={"User-Agent": USER_AGENT},
+        follow_redirects=True,
+    ) as client:
+        for url in urls:
+            try:
+                resp = await client.get(url)
+                if resp.status_code != 200:
+                    continue
+                data = resp.json()
+                if not isinstance(data, dict):
+                    continue
+                if data.get("success") is False or data.get("error"):
+                    continue
+                lat = data.get("latitude")
+                lon = data.get("longitude")
+                if lat is None or lon is None:
+                    continue
+                lat_f = float(lat)
+                lon_f = float(lon)
+                if not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+                    continue
+                city = str(data.get("city") or "").strip()
+                region = str(data.get("region") or "").strip()
+                country = str(data.get("country") or data.get("country_name") or "").strip()
+                label = ", ".join(p for p in (city, region, country) if p) or "Approximate IP location"
+                return {
+                    "lat": round(lat_f, 5),
+                    "lon": round(lon_f, 5),
+                    "source": "ip_geo",
+                    "accuracy_m": 5000,
+                    "label": label,
+                }
+            except Exception:
+                continue
+    return None

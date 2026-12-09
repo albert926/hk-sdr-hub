@@ -75,6 +75,10 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ lat, lon, source }),
     }),
+  getIpLocation: () =>
+    requestJson<{ lat: number; lon: number; source: string; accuracy_m?: number; label?: string }>(
+      '/api/location/ip'
+    ),
   scanFmBand: () =>
     requestJson<{ scanned_count: number; fm_networks: FmNetwork[] }>('/api/radio/scan-fm', {
       method: 'POST',

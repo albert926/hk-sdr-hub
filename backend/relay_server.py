@@ -20,10 +20,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from backend.config import FRONTEND_DIST, get_antenna_coach, get_fm_networks_sorted, load_presets
-from backend.enrichment import enrich_aircraft, enrich_vessel
+from backend.enrichment import enrich_aircraft, enrich_vessel, lookup_ip_location
 
 
-def _offline_status(connected_clients: int) -> Dict[str, Any]:
+def _offline_status(
+    connected_clients: int,
+    user_lat: float = 22.3193,
+    user_lon: float = 114.1694,
+    location_source: str = "default_hk",
+) -> Dict[str, Any]:
     return {
         "mode": "idle",
         "gain_db": 28.0,
@@ -37,9 +42,9 @@ def _offline_status(connected_clients: int) -> Dict[str, Any]:
         "squelch_db": -75.0,
         "active_preset_id": "rthk2-gough",
         "active_preset_name": "RTHK Radio 2 (Mt Gough)",
-        "user_lat": 22.3193,
-        "user_lon": 114.1694,
-        "location_source": "default_hk",
+        "user_lat": round(user_lat, 5),
+        "user_lon": round(user_lon, 5),
+        "location_source": location_source,
         "dongle_connected": False,
         "dongle_name": "Waiting for Hoster",
         "sdrpp_running": False,
@@ -104,12 +109,19 @@ class RelayHub:
 
         self.pending_cmds: Dict[str, asyncio.Future[Dict[str, Any]]] = {}
         self.measured_fm_db: Dict[int, float] = {}
+        self.user_lat: float = 22.3193
+        self.user_lon: float = 114.1694
+        self.location_source: str = "default_hk"
 
     def status_snapshot(self) -> Dict[str, Any]:
         count = len(self.status_queues)
         if self.host_ws is None or self.latest_status is None:
-            return _offline_status(count)
+            return _offline_status(count, self.user_lat, self.user_lon, self.location_source)
         snap = dict(self.latest_status)
+        if snap.get("location_source", "default_hk") == "default_hk" and self.location_source != "default_hk":
+            snap["user_lat"] = round(self.user_lat, 5)
+            snap["user_lon"] = round(self.user_lon, 5)
+            snap["location_source"] = self.location_source
         snap["relay_mode"] = True
         snap["host_online"] = True
         snap["host_name"] = self.host_name
@@ -294,6 +306,16 @@ async def _relay_post(path: str, request: Request, timeout: float = 20.0) -> JSO
     return JSONResponse(content=resp_body, status_code=status_code)
 
 
+@app.get("/api/location/ip")
+async def relay_ip_location(request: Request) -> Dict[str, Any]:
+    fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or ""
+    client_ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else None)
+    loc = await lookup_ip_location(client_ip)
+    if loc is None:
+        raise HTTPException(status_code=503, detail="IP geolocation lookup unavailable.")
+    return loc
+
+
 @app.post("/api/location")
 async def relay_location(request: Request) -> JSONResponse:
     raw = await request.body()
@@ -303,14 +325,43 @@ async def relay_location(request: Request) -> JSONResponse:
             body = json.loads(raw.decode("utf-8"))
         except Exception:
             body = None
+    if isinstance(body, dict) and "lat" in body and "lon" in body:
+        try:
+            lat_f = float(body["lat"])
+            lon_f = float(body["lon"])
+            if -90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0:
+                hub.user_lat = lat_f
+                hub.user_lon = lon_f
+                hub.location_source = str(body.get("source") or "browser")
+        except Exception:
+            pass
+
+    if hub.host_ws is None:
+        hub.broadcast_status()
+        snap = hub.status_snapshot()
+        return JSONResponse(
+            content={
+                "status": snap,
+                "fm_networks": get_fm_networks_sorted(
+                    user_lat=hub.user_lat,
+                    user_lon=hub.user_lon,
+                    measured_db=hub.measured_fm_db,
+                ),
+            },
+            status_code=200,
+        )
+
     status_code, resp_body = await hub.send_command("POST", "/api/location", body=body)
     if status_code >= 400:
         detail = resp_body.get("detail") if isinstance(resp_body, dict) else str(resp_body)
         raise HTTPException(status_code=status_code, detail=detail or f"Hoster error {status_code}")
+    if isinstance(resp_body, dict) and isinstance(resp_body.get("status"), dict):
+        hub.latest_status = dict(resp_body["status"])
+        hub.broadcast_status()
     if isinstance(resp_body, dict) and "fm_networks" not in resp_body:
         status_obj = resp_body.get("status") if isinstance(resp_body.get("status"), dict) else {}
-        lat = status_obj.get("user_lat", body.get("lat", 22.3193) if isinstance(body, dict) else 22.3193)
-        lon = status_obj.get("user_lon", body.get("lon", 114.1694) if isinstance(body, dict) else 114.1694)
+        lat = status_obj.get("user_lat", hub.user_lat)
+        lon = status_obj.get("user_lon", hub.user_lon)
         resp_body["fm_networks"] = get_fm_networks_sorted(
             user_lat=float(lat),
             user_lon=float(lon),

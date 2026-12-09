@@ -8,7 +8,7 @@ import os
 from contextlib import asynccontextmanager
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -22,7 +22,7 @@ from backend.config import (
     get_fm_networks_sorted,
     load_presets,
 )
-from backend.enrichment import enrich_aircraft, enrich_vessel
+from backend.enrichment import enrich_aircraft, enrich_vessel, lookup_ip_location
 from backend.gps_service import GpsService
 from backend.hardware_manager import HardwareManager
 from backend.host_relay_client import HostRelayClient
@@ -149,6 +149,16 @@ async def get_presets() -> Dict[str, Any]:
         measured_db=radio.measured_fm_db,
     )
     return data
+
+
+@app.get("/api/location/ip")
+async def get_ip_location(request: Request) -> Dict[str, Any]:
+    fwd = request.headers.get("cf-connecting-ip") or request.headers.get("x-forwarded-for") or ""
+    client_ip = fwd.split(",")[0].strip() if fwd else (request.client.host if request.client else None)
+    loc = await lookup_ip_location(client_ip)
+    if loc is None:
+        raise HTTPException(status_code=503, detail="IP geolocation lookup unavailable.")
+    return loc
 
 
 @app.post("/api/location")

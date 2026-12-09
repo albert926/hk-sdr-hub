@@ -83,6 +83,7 @@ export const AisView: React.FC<AisViewProps> = ({
   const vesselLayerRef = useRef<L.LayerGroup | null>(null);
   const trackLayerRef = useRef<L.LayerGroup | null>(null);
   const homeLayerRef = useRef<L.LayerGroup | null>(null);
+  const prevUserCoordRef = useRef<string>('');
 
   const [selectedMmsi, setSelectedMmsi] = useState<string | null>(null);
   const [enrichment, setEnrichment] = useState<VesselEnrichment | null>(null);
@@ -229,6 +230,12 @@ export const AisView: React.FC<AisViewProps> = ({
         className: 'hk-marker-tooltip',
       })
       .addTo(homeLayer);
+
+    const coordKey = `${userLat.toFixed(5)},${userLon.toFixed(5)}`;
+    if (prevUserCoordRef.current && prevUserCoordRef.current !== coordKey) {
+      mapRef.current?.panTo([userLat, userLon], { animate: true });
+    }
+    prevUserCoordRef.current = coordKey;
   }, [userLat, userLon]);
 
   useEffect(() => {

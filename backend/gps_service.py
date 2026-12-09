@@ -131,6 +131,82 @@ def acquire_gps_prns(iq: np.ndarray, sample_rate: int = GPS_SAMPLE_RATE, eco_mod
     }
 
 
+def build_gps_capture_args(gain_db: float, num_samples: int = 41000) -> List[str]:
+    """Build rtl_sdr GPS L1 capture args using -S (sync mode) to avoid libusb async-cancel hangs."""
+    return [
+        str(RTL_SDR_BIN),
+        "-S",
+        "-b",
+        "131072",
+        "-f",
+        str(GPS_L1_HZ),
+        "-s",
+        str(GPS_SAMPLE_RATE),
+        "-g",
+        f"{gain_db:.1f}",
+        "-n",
+        str(int(num_samples)),
+        "-",
+    ]
+
+
+async def _capture_iq_sync(gain_db: float, num_samples: int = 41000, timeout_s: float = 10.0) -> bytes:
+    """Run rtl_sdr in sync mode and read target IQ bytes without hanging on async teardown."""
+    target_bytes = int(num_samples) * 2
+    cmd = build_gps_capture_args(gain_db=gain_db, num_samples=num_samples)
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=get_subprocess_env(),
+    )
+
+    buf = bytearray()
+
+    async def _read_samples() -> None:
+        assert proc.stdout is not None
+        while len(buf) < target_bytes:
+            chunk = await proc.stdout.read(min(32768, target_bytes - len(buf)))
+            if not chunk:
+                break
+            buf.extend(chunk)
+
+    timed_out = False
+    try:
+        await asyncio.wait_for(_read_samples(), timeout=timeout_s)
+    except asyncio.TimeoutError:
+        timed_out = True
+
+    # If rtl_sdr already wrote the requested IQ bytes, don't let a slow USB close fail the capture.
+    if proc.returncode is None:
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=1.5 if not timed_out else 0.2)
+        except asyncio.TimeoutError:
+            proc.terminate()
+            try:
+                await asyncio.wait_for(proc.wait(), timeout=1.0)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+
+    stderr_b = b""
+    if proc.stderr is not None:
+        try:
+            stderr_b = await asyncio.wait_for(proc.stderr.read(), timeout=0.5)
+        except Exception:
+            stderr_b = b""
+
+    if len(buf) >= 2048 * 2:
+        return bytes(buf)
+
+    if timed_out:
+        err = stderr_b.decode("utf-8", errors="replace").strip()
+        raise RuntimeError(err or "rtl_sdr timed out during GPS L1 capture")
+
+    err = stderr_b.decode("utf-8", errors="replace").strip()
+    raise RuntimeError(err or "GPS L1 capture returned insufficient samples")
+
+
 class GpsService:
     """Manages periodic or one-shot GPS L1 C/A scans on the V4L dongle."""
 
@@ -178,65 +254,59 @@ class GpsService:
         self._latest["scanning"] = True
         await self._broadcast()
 
-        if bias_t:
-            set_bias_t_hardware(True)
-        # Capture ~20 ms (41000 samples, avoiding multiples of 131072) at 2.048 MS/s
-        proc = await asyncio.create_subprocess_exec(
-            str(RTL_SDR_BIN),
-            "-f",
-            str(GPS_L1_HZ),
-            "-s",
-            str(GPS_SAMPLE_RATE),
-            "-g",
-            f"{gain_db:.1f}",
-            "-n",
-            "41000",
-            "-",
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=get_subprocess_env(),
-        )
         try:
-            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=5.0)
-        except asyncio.TimeoutError:
-            proc.kill()
-            await proc.wait()
-            raise RuntimeError("rtl_sdr timed out during GPS L1 capture")
+            if bias_t:
+                set_bias_t_hardware(True)
 
-        if proc.returncode != 0 or len(stdout_b) < 2048 * 2:
-            err = stderr_b.decode("utf-8", errors="replace").strip()
-            raise RuntimeError(err or "GPS L1 capture returned insufficient samples")
+            # Retry once if USB is still settling right after stopping ADS-B / AIS / Radio
+            last_exc: Optional[Exception] = None
+            stdout_b = b""
+            for attempt in range(2):
+                try:
+                    stdout_b = await _capture_iq_sync(gain_db=gain_db, num_samples=41000, timeout_s=10.0)
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        await asyncio.sleep(0.45)
+            if last_exc is not None:
+                raise last_exc
 
-        u8 = np.frombuffer(stdout_b, dtype=np.uint8).astype(np.float32)
-        iq = ((u8[0::2] - 127.5) + 1j * (u8[1::2] - 127.5)) / 128.0
-        iq -= np.mean(iq)
+            u8 = np.frombuffer(stdout_b, dtype=np.uint8).astype(np.float32)
+            iq = ((u8[0::2] - 127.5) + 1j * (u8[1::2] - 127.5)) / 128.0
+            iq -= np.mean(iq)
 
-        acq = await asyncio.to_thread(acquire_gps_prns, iq, GPS_SAMPLE_RATE, eco_mode)
-        detected = acq["detected_count"]
-        if detected >= 4:
-            fix_status = f"Acquired {detected} GPS L1 PRNs (nav ready)"
-            note = "4+ GPS L1 satellites acquired on 1575.42 MHz."
-        elif detected > 0:
-            fix_status = f"Weak lock ({detected} PRN{'s' if detected != 1 else ''})"
-            note = "Move active GPS antenna closer to open sky (4+ PRNs needed for 3D fix)."
-        elif not bias_t:
-            fix_status = "0 SVs (Bias-T is off)"
-            note = "V4L tuned cleanly to 1575.42 MHz, but passive dipole / unpowered LNA cannot see -130 dBm GPS. Connect an active GPS patch antenna and enable Bias-T, or use Browser GPS on the map."
-        else:
-            fix_status = "0 SVs acquired indoors"
-            note = "Bias-T is on, but no GPS L1 PRNs cleared threshold. Place the active GPS patch outdoors with clear sky view."
+            acq = await asyncio.to_thread(acquire_gps_prns, iq, GPS_SAMPLE_RATE, eco_mode)
+            detected = acq["detected_count"]
+            if detected >= 4:
+                fix_status = f"Acquired {detected} GPS L1 PRNs (nav ready)"
+                note = "4+ GPS L1 satellites acquired on 1575.42 MHz."
+            elif detected > 0:
+                fix_status = f"Weak lock ({detected} PRN{'s' if detected != 1 else ''})"
+                note = "Move active GPS antenna closer to open sky (4+ PRNs needed for 3D fix)."
+            elif not bias_t:
+                fix_status = "0 SVs (Bias-T is off)"
+                note = "V4L tuned cleanly to 1575.42 MHz, but passive dipole / unpowered LNA cannot see -130 dBm GPS. Connect an active GPS patch antenna and enable Bias-T, or use Browser GPS on the map."
+            else:
+                fix_status = "0 SVs acquired indoors"
+                note = "Bias-T is on, but no GPS L1 PRNs cleared threshold. Place the active GPS patch outdoors with clear sky view."
 
-        self._latest = {
-            "running": self._running,
-            "scanning": False,
-            "timestamp": time.time(),
-            "bias_t_enabled": bias_t,
-            "fix_status": fix_status,
-            "note": note,
-            **acq,
-        }
-        await self._broadcast()
-        return self._latest
+            self._latest = {
+                "running": self._running,
+                "scanning": False,
+                "timestamp": time.time(),
+                "bias_t_enabled": bias_t,
+                "fix_status": fix_status,
+                "note": note,
+                **acq,
+            }
+            await self._broadcast()
+            return self._latest
+        except Exception:
+            self._latest["scanning"] = False
+            await self._broadcast()
+            raise
 
     async def start(self, gain_db: float, bias_t: bool = False, eco_mode: bool = False) -> None:
         await self.stop()
