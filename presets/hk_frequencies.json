@@ -104,6 +104,21 @@
       "gain_default_db": 38,
       "leg_ratio": 0.05,
       "note": "Requires an active 1575.42 MHz GPS patch antenna with Bias-T enabled (+4.5 V) outdoors; passive telescopic dipoles cannot reliably lock weak -130 dBm GPS signals."
+    },
+    "subghz": {
+      "id": "subghz",
+      "label": "Sub-GHz ISM / Flipper Chat (433.92 MHz)",
+      "freq_range_mhz": "300-928 MHz",
+      "leg_cm_min": 15.8,
+      "leg_cm_max": 17.0,
+      "leg_cm_target": 16.4,
+      "leg_in": "~6.5 in",
+      "orientation": "Vertical",
+      "gain_min_db": 38,
+      "gain_max_db": 49,
+      "gain_default_db": 44.5,
+      "leg_ratio": 0.16,
+      "note": "Match quarter-wave dipole length to frequency (~16.4 cm/leg at 433.92 MHz, ~8.0 cm at 868/915 MHz), orient vertically near an elevated window or outdoors, and use 42-49 dB gain for maximum long-range Flipper Zero reception."
     }
   },
   "fm_networks": [

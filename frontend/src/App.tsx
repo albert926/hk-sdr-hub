@@ -1,10 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, Plane, Radio, Satellite, Ship, X } from 'lucide-react';
+import { Bell, MessageSquare, Plane, Radio, Satellite, Ship, X } from 'lucide-react';
 import { api, setApiBaseUrl, wsUrl } from './api';
 import { PcmStreamPlayer } from './audioPlayer';
 import { AdsbView } from './components/AdsbView';
 import { AisView } from './components/AisView';
 import { AntennaCoach } from './components/AntennaCoach';
+import { FlipperChatView } from './components/FlipperChatView';
 import { GpsView } from './components/GpsView';
 import { HostConsoleView } from './components/HostConsoleView';
 import { RadioView } from './components/RadioView';
@@ -21,6 +22,8 @@ import {
   AntennaCoachProfile,
   AppMode,
   AudioMeta,
+  FlipperChatSnapshot,
+  FlipperEncryptionMode,
   FmNetwork,
   GpsSnapshot,
   HardwareStatus,
@@ -68,11 +71,37 @@ const EMPTY_AUDIO_META: AudioMeta = {
   sample_rate: 48000,
 };
 
+const EMPTY_CHAT: FlipperChatSnapshot = {
+  running: false,
+  receive_only: true,
+  frequency_hz: 433_920_000,
+  long_range: true,
+  encryption_mode: 'none',
+  key_configured: false,
+  key_fingerprint: null,
+  stats: {
+    packets_rx: 0,
+    crc_ok: 0,
+    fec_recovered: 0,
+    decrypted_count: 0,
+    locked_count: 0,
+    plaintext_count: 0,
+    replay_count: 0,
+    last_rssi_db: null,
+    last_snr_db: null,
+    last_cfo_hz: null,
+    noise_floor_db: -75.0,
+    peak_db: -75.0,
+  },
+  messages: [],
+  packets: [],
+};
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeId>(() => getSavedTheme());
   const [userRole, setUserRole] = useState<UserRole | null>(null);
   const [hostBaseUrl, setHostBaseUrl] = useState<string>('');
-  const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps'>('adsb');
+  const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps' | 'chat'>('adsb');
 
   useEffect(() => {
     applyTheme(theme);
@@ -87,6 +116,7 @@ export const App: React.FC = () => {
   const [adsbSnap, setAdsbSnap] = useState<AdsbSnapshot>(EMPTY_ADSB);
   const [aisSnap, setAisSnap] = useState<AisSnapshot>(EMPTY_AIS);
   const [gpsSnap, setGpsSnap] = useState<GpsSnapshot>(EMPTY_GPS);
+  const [chatSnap, setChatSnap] = useState<FlipperChatSnapshot>(EMPTY_CHAT);
   const [waterfallFrame, setWaterfallFrame] = useState<WaterfallFrame | null>(null);
 
   const [scanningFm, setScanningFm] = useState(false);
@@ -124,6 +154,14 @@ export const App: React.FC = () => {
   const playerRef = useRef<PcmStreamPlayer | null>(null);
   const browserHostRef = useRef<BrowserHostEngine | null>(null);
   const measuredFmDbRef = useRef<Record<number, number>>({});
+  const lastWfRenderMsRef = useRef<number>(0);
+
+  const pushWaterfallFrame = useCallback((frame: WaterfallFrame) => {
+    const now = performance.now();
+    if (now - lastWfRenderMsRef.current < 140) return;
+    lastWfRenderMsRef.current = now;
+    setWaterfallFrame(frame);
+  }, []);
   const webUsbSupported = isWebUsbSupported();
   const isLocalBrowserHost = browserHostState.status === 'hosting';
   const isHostAndClient = isLocalBrowserHost && userRole === 'both';
@@ -142,8 +180,9 @@ export const App: React.FC = () => {
       },
       onAdsb: (snap) => setAdsbSnap(snap),
       onAis: (snap) => setAisSnap(snap),
-      onWaterfall: (frame) => setWaterfallFrame(frame),
+      onWaterfall: (frame) => pushWaterfallFrame(frame),
       onGps: (snap) => setGpsSnap(snap),
+      onChat: (snap) => setChatSnap(snap),
       onAudio: (pcmBuffer, sampleRate, meta) => {
         playerRef.current?.feedLocalPcm(pcmBuffer, sampleRate, meta);
       },
@@ -181,7 +220,13 @@ export const App: React.FC = () => {
       .then((s) => {
         setStatus(s);
         setGainDraft(s.gain_db);
-        if (s.mode === 'ais' || s.mode === 'radio' || s.mode === 'adsb' || s.mode === 'gps') {
+        if (
+          s.mode === 'ais' ||
+          s.mode === 'radio' ||
+          s.mode === 'adsb' ||
+          s.mode === 'gps' ||
+          s.mode === 'chat'
+        ) {
           setViewMode(s.mode);
         }
         // Restore saved user location if backend is still at the default Hong Kong center
@@ -271,8 +316,9 @@ export const App: React.FC = () => {
     });
     connectWs('/ws/adsb', (data) => setAdsbSnap(data as AdsbSnapshot));
     connectWs('/ws/ais', (data) => setAisSnap(data as AisSnapshot));
-    connectWs('/ws/waterfall', (data) => setWaterfallFrame(data as WaterfallFrame));
+    connectWs('/ws/waterfall', (data) => pushWaterfallFrame(data as WaterfallFrame));
     connectWs('/ws/gps', (data) => setGpsSnap(data as GpsSnapshot));
+    connectWs('/ws/chat', (data) => setChatSnap(data as FlipperChatSnapshot));
     connectWs('/ws/tracker', (data) => {
       const ev = data as AlertEvent;
       if (!ev || !ev.message) return;
@@ -298,7 +344,9 @@ export const App: React.FC = () => {
     } else {
       player.disconnect();
       setAudioMeta(EMPTY_AUDIO_META);
-      setWaterfallFrame(null);
+      if (status?.mode !== 'chat') {
+        setWaterfallFrame(null);
+      }
     }
   }, [status?.mode, isHostAndClient]);
 
@@ -319,7 +367,7 @@ export const App: React.FC = () => {
   const isPaused = Boolean(status?.mode === 'idle' && status?.released_for_sdrpp);
 
   const handleSelectMode = useCallback(
-    async (mode: 'adsb' | 'ais' | 'radio' | 'gps', forceResume = false) => {
+    async (mode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat', forceResume = false) => {
       setViewMode(mode);
       if (isPaused && !forceResume) {
         return;
@@ -347,6 +395,20 @@ export const App: React.FC = () => {
           );
           setStatus(res.status);
           setGpsSnap(res.gps);
+          setGainDraft(res.status.gain_db);
+        } else if (mode === 'chat') {
+          const freq = status?.chat_freq_hz ?? chatSnap.frequency_hz ?? 433_920_000;
+          const payload = {
+            frequency_hz: freq,
+            long_range: chatSnap.long_range,
+          };
+          const res = await callControl<{ status: HardwareStatus; chat: FlipperChatSnapshot }>(
+            '/api/mode/chat',
+            payload,
+            () => api.startChat(payload)
+          );
+          setStatus(res.status);
+          setChatSnap(res.chat);
           setGainDraft(res.status.gain_db);
         } else {
           await playerRef.current?.ensureAudioReady();
@@ -384,6 +446,9 @@ export const App: React.FC = () => {
       status?.bandwidth_hz,
       status?.active_preset_id,
       status?.active_preset_name,
+      status?.chat_freq_hz,
+      chatSnap.frequency_hz,
+      chatSnap.long_range,
     ]
   );
 
@@ -395,6 +460,7 @@ export const App: React.FC = () => {
       else if (e.key === '2') void handleSelectMode('ais');
       else if (e.key === '3') void handleSelectMode('radio');
       else if (e.key === '4') void handleSelectMode('gps');
+      else if (e.key === '5') void handleSelectMode('chat');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -503,6 +569,62 @@ export const App: React.FC = () => {
         api.getStatus().then(setStatus).catch(() => {});
       }
     }
+  };
+
+  const handleStartChat = async (params: {
+    frequency_hz: number;
+    gain_db?: number;
+    long_range?: boolean;
+    encryption_mode?: FlipperEncryptionMode;
+    secret?: string;
+  }) => {
+    setViewMode('chat');
+    setBusyMode('chat');
+    try {
+      if (isPaused) {
+        await callControl('/api/hardware/resume', {}, () => api.resumeDongle()).catch(
+          () => undefined
+        );
+      }
+      const res = await callControl<{ status: HardwareStatus; chat: FlipperChatSnapshot }>(
+        '/api/mode/chat',
+        params,
+        () => api.startChat(params)
+      );
+      setStatus(res.status);
+      setChatSnap(res.chat);
+      setGainDraft(res.status.gain_db);
+    } catch {
+      if (isLocalBrowserHost && browserHostRef.current) {
+        setStatus(browserHostRef.current.statusSnapshot());
+      } else {
+        api.getStatus().then(setStatus).catch(() => {});
+      }
+    } finally {
+      setBusyMode(null);
+    }
+  };
+
+  const handleUpdateChatConfig = async (params: {
+    long_range?: boolean;
+    encryption_mode?: FlipperEncryptionMode;
+    secret?: string;
+  }) => {
+    const res = await callControl<{ chat: FlipperChatSnapshot }>(
+      '/api/chat/config',
+      params,
+      () => api.updateChatConfig(params)
+    );
+    setChatSnap(res.chat);
+  };
+
+  const handleClearChat = async () => {
+    const res = await callControl<{ chat: FlipperChatSnapshot }>(
+      '/api/chat/clear',
+      {},
+      () => api.clearChat()
+    );
+    setChatSnap(res.chat);
   };
 
   const handleScanFmBand = async () => {
@@ -703,6 +825,8 @@ export const App: React.FC = () => {
     effectiveCoach = status?.mode === 'ais' ? status.antenna_coach : antennaProfiles.marine;
   } else if (viewMode === 'gps' && antennaProfiles.gps) {
     effectiveCoach = status?.mode === 'gps' ? status.antenna_coach : antennaProfiles.gps;
+  } else if (viewMode === 'chat' && antennaProfiles.subghz) {
+    effectiveCoach = status?.mode === 'chat' ? status.antenna_coach : antennaProfiles.subghz;
   } else if (viewMode === 'radio' && status?.antenna_coach) {
     effectiveCoach = status.antenna_coach;
   }
@@ -719,7 +843,7 @@ export const App: React.FC = () => {
   );
 
   const mobileTabs: {
-    id: 'adsb' | 'ais' | 'radio' | 'gps';
+    id: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat';
     label: string;
     Icon: React.FC<{ className?: string }>;
   }[] = [
@@ -727,6 +851,7 @@ export const App: React.FC = () => {
     { id: 'ais', label: 'AIS', Icon: Ship },
     { id: 'radio', label: 'Radio', Icon: Radio },
     { id: 'gps', label: 'GPS', Icon: Satellite },
+    { id: 'chat', label: 'Chat', Icon: MessageSquare },
   ];
 
   return (
@@ -762,7 +887,8 @@ export const App: React.FC = () => {
               (status?.mode === 'adsb' ||
                 status?.mode === 'ais' ||
                 status?.mode === 'radio' ||
-                status?.mode === 'gps')
+                status?.mode === 'gps' ||
+                status?.mode === 'chat')
             ) {
               setViewMode(status.mode);
             }
@@ -887,6 +1013,23 @@ export const App: React.FC = () => {
                 coachNode={coachNode}
               />
             )}
+            {viewMode === 'chat' && (
+              <FlipperChatView
+                status={status}
+                chat={chatSnap}
+                waterfallFrame={waterfallFrame}
+                gainDraft={gainDraft}
+                onStartChat={handleStartChat}
+                onUpdateConfig={handleUpdateChatConfig}
+                onClearChat={handleClearChat}
+                onReleaseDongle={handleReleaseDongle}
+                onApplyMaxGain={async (g) => {
+                  setGainDraft(g);
+                  await handleGainCommit(g);
+                }}
+                coachNode={coachNode}
+              />
+            )}
           </div>
         )}
       </main>
@@ -930,7 +1073,7 @@ export const App: React.FC = () => {
       {userRole !== null && (
         <nav
           aria-label="Mobile receiver navigation"
-          className="md:hidden relative z-30 shrink-0 min-h-[58px] pt-1.5 pb-[max(env(safe-area-inset-bottom),6px)] px-2 hk-glass-bar border-t grid grid-cols-4 gap-1"
+          className="md:hidden relative z-30 shrink-0 min-h-[58px] pt-1.5 pb-[max(env(safe-area-inset-bottom),6px)] px-2 hk-glass-bar border-t grid grid-cols-5 gap-1"
         >
           {mobileTabs.map(({ id, label, Icon }) => {
             const selected = viewMode === id;

@@ -7,10 +7,12 @@
 import {
   WebAdsbDecoder,
   WebAisDecoder,
+  WebFlipperChatDecoder,
   WebRadioDsp,
   acquireGpsL1Snapshot,
   measureFmHopPower,
 } from './dsp';
+import { FlipperEncryptionMode } from '../types';
 
 type WorkerCommand =
   | {
@@ -31,7 +33,26 @@ type WorkerCommand =
   | {
       type: 'set_mode';
       gen: number;
-      mode: 'idle' | 'adsb' | 'ais' | 'radio' | 'gps';
+      mode: 'idle' | 'adsb' | 'ais' | 'radio' | 'gps' | 'chat';
+    }
+  | {
+      type: 'init_chat';
+      gen: number;
+      centerHz: number;
+      longRange: boolean;
+      encryptionMode?: FlipperEncryptionMode;
+      secret?: string;
+    }
+  | {
+      type: 'update_chat_config';
+      id: number;
+      longRange?: boolean;
+      encryptionMode?: FlipperEncryptionMode;
+      secret?: string;
+    }
+  | {
+      type: 'clear_chat';
+      id: number;
     }
   | {
       type: 'set_location';
@@ -41,7 +62,7 @@ type WorkerCommand =
   | {
       type: 'iq';
       gen: number;
-      mode: 'radio' | 'adsb' | 'ais';
+      mode: 'radio' | 'adsb' | 'ais' | 'chat';
       buffer: ArrayBuffer;
     }
   | {
@@ -62,15 +83,17 @@ type WorkerCommand =
     }
   | {
       type: 'snapshot_request';
-      target: 'adsb' | 'ais';
+      target: 'adsb' | 'ais' | 'chat';
     };
 
 let radioDsp: WebRadioDsp | null = null;
 const adsbDecoder = new WebAdsbDecoder();
 const aisDecoder = new WebAisDecoder();
+const chatDecoder = new WebFlipperChatDecoder();
 let activeGen = 0;
 let lastAdsbEmitMs = 0;
 let lastAisEmitMs = 0;
+let lastChatEmitMs = 0;
 
 const postWorkerMsg = (msg: unknown, transfer?: Transferable[]): void => {
   (
@@ -93,6 +116,46 @@ self.onmessage = async (ev: MessageEvent<WorkerCommand>) => {
       );
       adsbDecoder.setRunning(false);
       aisDecoder.setRunning(false);
+      chatDecoder.running = false;
+      return;
+    }
+    case 'init_chat': {
+      activeGen = msg.gen;
+      adsbDecoder.setRunning(false);
+      aisDecoder.setRunning(false);
+      radioDsp = null;
+      chatDecoder.resetStream(msg.centerHz, msg.longRange);
+      if (msg.encryptionMode !== undefined) {
+        try {
+          await chatDecoder.updateCrypto(msg.encryptionMode, msg.secret || '');
+        } catch {
+          // ignore invalid draft on init
+        }
+      }
+      postWorkerMsg({ type: 'chat_out', gen: msg.gen, snapshot: chatDecoder.snapshot(), waterfall: null });
+      return;
+    }
+    case 'update_chat_config': {
+      try {
+        if (typeof msg.longRange === 'boolean') {
+          chatDecoder.setLongRange(msg.longRange);
+        }
+        if (msg.encryptionMode !== undefined) {
+          await chatDecoder.updateCrypto(msg.encryptionMode, msg.secret || '');
+        }
+        postWorkerMsg({ type: 'chat_config_res', id: msg.id, snapshot: chatDecoder.snapshot() });
+      } catch (err) {
+        postWorkerMsg({
+          type: 'chat_config_res',
+          id: msg.id,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      return;
+    }
+    case 'clear_chat': {
+      chatDecoder.clear();
+      postWorkerMsg({ type: 'chat_config_res', id: msg.id, snapshot: chatDecoder.snapshot() });
       return;
     }
     case 'update_radio': {
@@ -103,6 +166,12 @@ self.onmessage = async (ev: MessageEvent<WorkerCommand>) => {
       activeGen = msg.gen;
       adsbDecoder.setRunning(msg.mode === 'adsb');
       aisDecoder.setRunning(msg.mode === 'ais');
+      if (msg.mode !== 'chat') {
+        if (chatDecoder.running) {
+          await chatDecoder.flushBurst(true);
+        }
+        chatDecoder.running = false;
+      }
       if (msg.mode !== 'radio') {
         radioDsp = null;
       }
@@ -116,8 +185,10 @@ self.onmessage = async (ev: MessageEvent<WorkerCommand>) => {
     case 'snapshot_request': {
       if (msg.target === 'adsb') {
         postWorkerMsg({ type: 'adsb', snapshot: adsbDecoder.snapshot() });
-      } else {
+      } else if (msg.target === 'ais') {
         postWorkerMsg({ type: 'ais', snapshot: aisDecoder.snapshot() });
+      } else {
+        postWorkerMsg({ type: 'chat_out', snapshot: chatDecoder.snapshot(), waterfall: null });
       }
       return;
     }
@@ -160,6 +231,20 @@ self.onmessage = async (ev: MessageEvent<WorkerCommand>) => {
         } else {
           postWorkerMsg({ type: 'iq_done', gen: msg.gen });
         }
+      } else if (msg.mode === 'chat') {
+        const res = await chatDecoder.processUint8Iq(raw);
+        const now = performance.now();
+        let snap = null;
+        if (res.hadActivity || now - lastChatEmitMs >= 900) {
+          lastChatEmitMs = now;
+          snap = chatDecoder.snapshot();
+        }
+        postWorkerMsg({
+          type: 'chat_out',
+          gen: msg.gen,
+          snapshot: snap,
+          waterfall: res.waterfall,
+        });
       } else {
         postWorkerMsg({ type: 'iq_done', gen: msg.gen });
       }

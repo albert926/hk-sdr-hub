@@ -13,11 +13,13 @@ import {
   AntennaCoachProfile,
   AppMode,
   AudioMeta,
+  FlipperChatSnapshot,
+  FlipperEncryptionMode,
   GpsSnapshot,
   HardwareStatus,
   WaterfallFrame,
 } from '../types';
-import { GPS_L1_HZ, GPS_SAMPLE_RATE } from './dsp';
+import { CHAT_IQ_RATE, CHAT_OFFSET_HZ, GPS_L1_HZ, GPS_SAMPLE_RATE } from './dsp';
 import { RtlSdrV4LDevice, requestV4LDevice } from './rtlSdrV4L';
 import { USBConnectionEvent, USBDevice } from './webusbTypes';
 
@@ -34,6 +36,7 @@ export interface LocalHostCallbacks {
   onAis?: (snap: AisSnapshot) => void;
   onWaterfall?: (frame: WaterfallFrame) => void;
   onGps?: (snap: GpsSnapshot) => void;
+  onChat?: (snap: FlipperChatSnapshot) => void;
   onAudio?: (pcmBuffer: ArrayBuffer, sampleRate: number, meta?: AudioMeta) => void;
 }
 
@@ -43,6 +46,7 @@ interface SubscriberCounts {
   ais: number;
   waterfall: number;
   gps: number;
+  chat: number;
   audio: number;
 }
 
@@ -50,6 +54,7 @@ const DEFAULT_GAIN_BY_MODE: Record<string, number> = {
   adsb: 38.6,
   ais: 36.4,
   gps: 38.0,
+  subghz: 44.5,
   fm: 22.9,
   airband: 32.8,
   marine: 36.4,
@@ -109,6 +114,7 @@ function resolveBandId(appMode: AppMode, freqHz: number | null): string {
   if (appMode === 'adsb') return 'adsb';
   if (appMode === 'ais') return 'marine';
   if (appMode === 'gps') return 'gps';
+  if (appMode === 'chat') return 'subghz';
   if (freqHz !== null) {
     if (freqHz < 30_000_000) return 'hf';
     if (freqHz >= 87_000_000 && freqHz <= 108_500_000) return 'fm';
@@ -138,6 +144,7 @@ export class BrowserHostEngine {
     ais: 0,
     waterfall: 0,
     gps: 0,
+    chat: 0,
     audio: 0,
   };
 
@@ -157,6 +164,10 @@ export class BrowserHostEngine {
   private pendingGps = new Map<
     number,
     { resolve: (snap: GpsSnapshot) => void; reject: (err: Error) => void }
+  >();
+  private pendingChatConfig = new Map<
+    number,
+    { resolve: (snap: FlipperChatSnapshot) => void; reject: (err: Error) => void }
   >();
   private pendingFmHop = new Map<number, (measured: Record<number, number>) => void>();
 
@@ -196,6 +207,31 @@ export class BrowserHostEngine {
     l1_spectrum: [],
     satellites: [],
   };
+  private latestChat: FlipperChatSnapshot = {
+    running: false,
+    receive_only: true,
+    frequency_hz: 433_920_000,
+    long_range: true,
+    encryption_mode: 'none',
+    key_configured: false,
+    key_fingerprint: null,
+    stats: {
+      packets_rx: 0,
+      crc_ok: 0,
+      fec_recovered: 0,
+      decrypted_count: 0,
+      locked_count: 0,
+      plaintext_count: 0,
+      replay_count: 0,
+      last_rssi_db: null,
+      last_snr_db: null,
+      last_cfo_hz: null,
+      noise_floor_db: -75.0,
+      peak_db: -75.0,
+    },
+    messages: [],
+    packets: [],
+  };
 
   // Local hardware state mirror
   private mode: AppMode = 'idle';
@@ -209,6 +245,8 @@ export class BrowserHostEngine {
   private squelchDb = -75.0;
   private activePresetId: string | null = 'rthk2-gough';
   private activePresetName: string | null = 'RTHK Radio 2 (Mt Gough)';
+  private chatFreqHz = 433_920_000;
+  private chatLongRange = true;
   private userLat = 22.3193;
   private userLon = 114.1694;
   private locationSource = 'default_hk';
@@ -241,6 +279,7 @@ export class BrowserHostEngine {
         if (this.mode === 'adsb') this.localCallbacks.onAdsb?.(this.latestAdsb);
         else if (this.mode === 'ais') this.localCallbacks.onAis?.(this.latestAis);
         else if (this.mode === 'gps') this.localCallbacks.onGps?.(this.latestGps);
+        else if (this.mode === 'chat') this.localCallbacks.onChat?.(this.latestChat);
       }
     }
   }
@@ -259,15 +298,29 @@ export class BrowserHostEngine {
     if (this.mode === 'adsb') coachFreq = 1_090_000_000;
     else if (this.mode === 'ais') coachFreq = 162_000_000;
     else if (this.mode === 'gps') coachFreq = GPS_L1_HZ;
+    else if (this.mode === 'chat') coachFreq = this.chatFreqHz;
     const band = resolveBandId(this.mode, coachFreq);
     const base = this.antennaProfiles[band] || this.antennaProfiles.airband || FALLBACK_COACH;
-    return {
+    const out: AntennaCoachProfile = {
       ...base,
       active_mode: this.mode,
       tuned_freq_hz: coachFreq,
       upconverter_active: Boolean(coachFreq !== null && coachFreq < 28_800_000),
       direct_sampling: false,
     };
+    if (band === 'subghz' && coachFreq !== null && coachFreq > 0) {
+      const freqMhz = coachFreq / 1_000_000;
+      const legCm = Math.round(Math.max(4.5, Math.min(100, 7125 / freqMhz)) * 10) / 10;
+      const legIn = Math.round((legCm / 2.54) * 10) / 10;
+      out.freq_range_mhz = `${freqMhz.toFixed(2)} MHz`;
+      out.label = `Sub-GHz Flipper Chat (${freqMhz.toFixed(2)} MHz)`;
+      out.leg_cm_target = legCm;
+      out.leg_cm_min = Math.round(Math.max(4.0, legCm * 0.96) * 10) / 10;
+      out.leg_cm_max = Math.round(Math.min(105.0, legCm * 1.04) * 10) / 10;
+      out.leg_in = `~${legIn} in`;
+      out.leg_ratio = Math.round(Math.max(0.05, Math.min(1.0, legCm / 100)) * 100) / 100;
+    }
+    return out;
   }
 
   public statusSnapshot(): HardwareStatus {
@@ -284,6 +337,7 @@ export class BrowserHostEngine {
       squelch_db: this.squelchDb,
       active_preset_id: this.activePresetId,
       active_preset_name: this.activePresetName,
+      chat_freq_hz: this.chatFreqHz,
       user_lat: Math.round(this.userLat * 100000) / 100000,
       user_lon: Math.round(this.userLon * 100000) / 100000,
       location_source: this.locationSource,
@@ -449,6 +503,51 @@ export class BrowserHostEngine {
           }
           return;
         }
+        case 'chat_out': {
+          if (typeof msg.gen === 'number') {
+            if (this.pendingWorkerBlocks > 0) this.pendingWorkerBlocks--;
+            if (msg.gen !== this.streamGen || this.mode !== 'chat') return;
+          }
+          const snap = msg.snapshot as FlipperChatSnapshot | null;
+          const wf = msg.waterfall as WaterfallFrame | null;
+          if (snap) {
+            this.latestChat = snap;
+            if (this.localClientActive) {
+              this.localCallbacks.onChat?.(snap);
+            }
+            if (this.subscribers.chat > 0 || this.subscribers.clients > 0) {
+              this.sendJson('chat', snap);
+            }
+          }
+          if (wf) {
+            if (this.subscribers.waterfall > 0) {
+              this.sendJson('waterfall', wf);
+            }
+            if (this.localClientActive) {
+              this.localCallbacks.onWaterfall?.(wf);
+            }
+          }
+          return;
+        }
+        case 'chat_config_res': {
+          const id = Number(msg.id);
+          const pending = this.pendingChatConfig.get(id);
+          if (pending) {
+            this.pendingChatConfig.delete(id);
+            if (msg.error) {
+              pending.reject(new Error(String(msg.error)));
+            } else {
+              const snap = msg.snapshot as FlipperChatSnapshot;
+              this.latestChat = snap;
+              if (this.localClientActive) this.localCallbacks.onChat?.(snap);
+              if (this.subscribers.chat > 0 || this.subscribers.clients > 0) {
+                this.sendJson('chat', snap);
+              }
+              pending.resolve(snap);
+            }
+          }
+          return;
+        }
       }
     };
     this.worker = w;
@@ -460,6 +559,10 @@ export class BrowserHostEngine {
       p.reject(new Error('DSP worker stopped'));
     }
     this.pendingGps.clear();
+    for (const p of this.pendingChatConfig.values()) {
+      p.reject(new Error('DSP worker stopped'));
+    }
+    this.pendingChatConfig.clear();
     this.pendingFmHop.clear();
     this.pendingWorkerBlocks = 0;
     if (this.worker) {
@@ -546,6 +649,7 @@ export class BrowserHostEngine {
           this.sendJson('adsb', this.latestAdsb);
           this.sendJson('ais', this.latestAis);
           this.sendJson('gps', this.latestGps);
+          this.sendJson('chat', this.latestChat);
 
           this.pingTimer = window.setInterval(() => {
             if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -576,6 +680,7 @@ export class BrowserHostEngine {
               ais: Number(d.ais ?? 0),
               waterfall: Number(d.waterfall ?? 0),
               gps: Number(d.gps ?? 0),
+              chat: Number(d.chat ?? 0),
               audio: Number(d.audio ?? 0),
             };
             this.localCallbacks.onStatus?.(this.statusSnapshot());
@@ -818,10 +923,50 @@ export class BrowserHostEngine {
     this.runPipelinedLoop(dev, blockIqSamples * 2, 'radio', gen);
   }
 
+  private async startChatStream(
+    dev: RtlSdrV4LDevice,
+    freqHz: number,
+    longRange: boolean,
+    encryptionMode?: FlipperEncryptionMode,
+    secret?: string
+  ): Promise<void> {
+    const tunedHz = Math.max(500_000, Math.min(1_766_000_000, Math.round(freqHz) + CHAT_OFFSET_HZ));
+    const rate = await dev.setSampleRate(CHAT_IQ_RATE);
+    await dev.setCenterFreq(tunedHz);
+    await dev.setGain(this.gainDb);
+    await dev.resetBuffer();
+
+    this.sampleRateHz = rate;
+    this.mode = 'chat';
+    this.chatFreqHz = Math.round(freqHz);
+    this.chatLongRange = longRange;
+
+    const gen = ++this.streamGen;
+    const w = this.ensureWorker();
+    w.postMessage({
+      type: 'init_chat',
+      gen,
+      centerHz: this.chatFreqHz,
+      longRange,
+      encryptionMode,
+      secret,
+    });
+    this.latestChat = {
+      ...this.latestChat,
+      running: true,
+      frequency_hz: this.chatFreqHz,
+      long_range: longRange,
+    };
+    if (this.localClientActive) this.localCallbacks.onChat?.(this.latestChat);
+    this.sendJson('chat', this.latestChat);
+
+    this.runPipelinedLoop(dev, 32_768, 'chat', gen);
+  }
+
   private runPipelinedLoop(
     dev: RtlSdrV4LDevice,
     blockBytes: number,
-    streamMode: 'radio' | 'adsb' | 'ais',
+    streamMode: 'radio' | 'adsb' | 'ais' | 'chat',
     gen: number
   ): void {
     this.streamStopFlag = false;
@@ -1194,6 +1339,68 @@ export class BrowserHostEngine {
         return { status: 200, body: { status: this.statusSnapshot(), gps: this.latestGps } };
       }
 
+      if (path === '/api/mode/chat') {
+        const freq = Number(body.frequency_hz ?? this.chatFreqHz ?? 433_920_000);
+        const longRange = typeof body.long_range === 'boolean' ? body.long_range : this.chatLongRange;
+        const encMode =
+          typeof body.encryption_mode === 'string'
+            ? (body.encryption_mode as FlipperEncryptionMode)
+            : undefined;
+        const secret = typeof body.secret === 'string' ? body.secret : undefined;
+        const reqGain = typeof body.gain_db === 'number' ? body.gain_db : undefined;
+        const reqBias = typeof body.bias_t === 'boolean' ? body.bias_t : undefined;
+        const gain =
+          reqGain !== undefined
+            ? reqGain
+            : this.mode === 'chat'
+              ? this.gainDb
+              : DEFAULT_GAIN_BY_MODE.subghz;
+        const dev = await this.prepareModeTransition(gain, reqBias);
+        await this.startChatStream(dev, freq, longRange, encMode, secret);
+        this.broadcastStatus();
+        return { status: 200, body: { status: this.statusSnapshot(), chat: this.latestChat } };
+      }
+
+      if (path === '/api/chat/config') {
+        const w = this.ensureWorker();
+        const id = ++this.workerTaskSeq;
+        if (typeof body.long_range === 'boolean') {
+          this.chatLongRange = body.long_range;
+        }
+        try {
+          const snap = await new Promise<FlipperChatSnapshot>((resolve, reject) => {
+            this.pendingChatConfig.set(id, { resolve, reject });
+            w.postMessage({
+              type: 'update_chat_config',
+              id,
+              longRange: typeof body.long_range === 'boolean' ? body.long_range : undefined,
+              encryptionMode:
+                typeof body.encryption_mode === 'string'
+                  ? (body.encryption_mode as FlipperEncryptionMode)
+                  : undefined,
+              secret: typeof body.secret === 'string' ? body.secret : undefined,
+            });
+          });
+          return { status: 200, body: { chat: snap } };
+        } catch (err) {
+          return { status: 400, body: { detail: err instanceof Error ? err.message : String(err) } };
+        }
+      }
+
+      if (path === '/api/chat/clear') {
+        const w = this.ensureWorker();
+        const id = ++this.workerTaskSeq;
+        const snap = await new Promise<FlipperChatSnapshot>((resolve, reject) => {
+          this.pendingChatConfig.set(id, { resolve, reject });
+          w.postMessage({ type: 'clear_chat', id });
+        });
+        return { status: 200, body: { chat: snap } };
+      }
+
+      if (path === '/api/chat/snapshot') {
+        return { status: 200, body: this.latestChat };
+      }
+
       if (path === '/api/gps/locate') {
         const prevMode = this.mode;
         const prevGain = this.gainDb;
@@ -1205,12 +1412,14 @@ export class BrowserHostEngine {
         const gpsSnap = await this.runGpsCapture(dev, false);
 
         let resumedMode = 'idle';
-        if (prevMode === 'adsb' || prevMode === 'ais' || prevMode === 'radio') {
+        if (prevMode === 'adsb' || prevMode === 'ais' || prevMode === 'radio' || prevMode === 'chat') {
           this.gainDb = prevGain;
           if (prevMode === 'adsb') await this.startAdsbStream(dev);
           else if (prevMode === 'ais') await this.startAisStream(dev);
           else if (prevMode === 'radio' && prevFreq !== null) {
             await this.startRadioStream(dev, prevFreq, prevRMode, prevBw);
+          } else if (prevMode === 'chat') {
+            await this.startChatStream(dev, this.chatFreqHz, this.chatLongRange);
           }
           resumedMode = prevMode;
         } else {
@@ -1264,7 +1473,7 @@ export class BrowserHostEngine {
         const curMode = this.mode;
         if (
           needRestart &&
-          (curMode === 'adsb' || curMode === 'ais' || curMode === 'radio' || curMode === 'gps')
+          (curMode === 'adsb' || curMode === 'ais' || curMode === 'radio' || curMode === 'gps' || curMode === 'chat')
         ) {
           const dev = await this.prepareModeTransition(this.gainDb, this.biasT);
           if (curMode === 'adsb') await this.startAdsbStream(dev);
@@ -1273,6 +1482,8 @@ export class BrowserHostEngine {
             await this.startRadioStream(dev, this.activeFreqHz, this.radioMode, this.bandwidthHz);
           } else if (curMode === 'gps') {
             this.startGpsStream(dev);
+          } else if (curMode === 'chat') {
+            await this.startChatStream(dev, this.chatFreqHz, this.chatLongRange);
           }
         }
         this.broadcastStatus();

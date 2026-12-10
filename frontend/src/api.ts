@@ -1,6 +1,7 @@
 import {
   AircraftEnrichment,
   AlertEvent,
+  FlipperChatSnapshot,
   FmNetwork,
   GpsSnapshot,
   HardwareStatus,
@@ -72,6 +73,31 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(gain_db !== undefined ? { gain_db } : {}),
     }),
+  startChat: (params: {
+    frequency_hz?: number;
+    gain_db?: number;
+    long_range?: boolean;
+    encryption_mode?: string;
+    secret?: string;
+  }) =>
+    requestJson<{ status: HardwareStatus; chat: FlipperChatSnapshot }>('/api/mode/chat', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  updateChatConfig: (params: {
+    long_range?: boolean;
+    encryption_mode?: string;
+    secret?: string;
+  }) =>
+    requestJson<{ chat: FlipperChatSnapshot }>('/api/chat/config', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  clearChat: () =>
+    requestJson<{ chat: FlipperChatSnapshot }>('/api/chat/clear', {
+      method: 'POST',
+    }),
+  getChatSnapshot: () => requestJson<FlipperChatSnapshot>('/api/chat/snapshot'),
   locateViaGps: () =>
     requestJson<{ gps: GpsSnapshot; resumed_mode: string; status: HardwareStatus }>('/api/gps/locate', {
       method: 'POST',

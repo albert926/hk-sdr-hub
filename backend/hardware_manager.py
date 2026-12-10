@@ -109,6 +109,7 @@ class HardwareManager:
         self.squelch_db: float = -75.0
         self.active_preset_id: Optional[str] = "rthk2-gough"
         self.active_preset_name: Optional[str] = "RTHK Radio 2 (Mt Gough)"
+        self.chat_freq_hz: int = 433_920_000
 
         self.user_lat: float = HK_CENTER_LAT
         self.user_lon: float = HK_CENTER_LON
@@ -164,6 +165,8 @@ class HardwareManager:
             coach_freq = 162000000
         elif self.mode == "gps":
             coach_freq = 1575420000
+        elif self.mode == "chat":
+            coach_freq = self.chat_freq_hz
 
         return {
             "mode": self.mode,
@@ -178,6 +181,7 @@ class HardwareManager:
             "squelch_db": self.squelch_db,
             "active_preset_id": self.active_preset_id,
             "active_preset_name": self.active_preset_name,
+            "chat_freq_hz": self.chat_freq_hz,
             "user_lat": round(self.user_lat, 5),
             "user_lon": round(self.user_lon, 5),
             "location_source": self.location_source,

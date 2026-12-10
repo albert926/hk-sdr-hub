@@ -11,6 +11,10 @@ import {
   AdsbSnapshot,
   AircraftRecord,
   AisSnapshot,
+  FlipperChatMessage,
+  FlipperChatSnapshot,
+  FlipperEncryptionMode,
+  FlipperRawPacket,
   FmNetwork,
   FmTransmitter,
   GpsSatellite,
@@ -1854,4 +1858,949 @@ export function rankFmNetworksLocal(
 
   enriched.sort((a, b) => b.rank - a.rank);
   return enriched.map((item) => item.net);
+}
+
+// =============================================================================
+// Long-Range Flipper Zero Sub-GHz Chat Decoder (CC1101 GFSK 9.993 kbaud)
+// =============================================================================
+
+export const CHAT_IQ_RATE = 256_000;
+export const CHAT_OFFSET_HZ = -64_000;
+const CHAT_BB_RATE = 128_000;
+const CHAT_BAUD = 9992.98095703125;
+const CHAT_SPS = CHAT_BB_RATE / CHAT_BAUD;
+const CHAT_MAX_LEN = 62;
+const CHAT_MAX_HISTORY = 200;
+const CHAT_BURST_MS = 250;
+
+function crc16Cc1101(data: Uint8Array, length: number): number {
+  let crc = 0xffff;
+  for (let i = 0; i < length; i++) {
+    crc ^= (data[i] & 0xff) << 8;
+    for (let b = 0; b < 8; b++) {
+      if (crc & 0x8000) {
+        crc = ((crc << 1) ^ 0x8005) & 0xffff;
+      } else {
+        crc = (crc << 1) & 0xffff;
+      }
+    }
+  }
+  return crc;
+}
+
+function bytesToHex(bytes: Uint8Array, maxLen = bytes.length): string {
+  const n = Math.min(bytes.length, maxLen);
+  let out = '';
+  for (let i = 0; i < n; i++) {
+    out += bytes[i].toString(16).padStart(2, '0');
+  }
+  return out;
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim().replace(/[\s:-]/g, '');
+  if (clean.length !== 64 || !/^[0-9a-fA-F]{64}$/.test(clean)) {
+    throw new Error('Hex key must be 64 hexadecimal characters (32 bytes / 256 bits).');
+  }
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) {
+    out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+export class WebFlipperChatDecoder {
+  centerHz = 433_920_000;
+  longRange = true;
+  running = false;
+
+  encryptionMode: FlipperEncryptionMode = 'none';
+  private aesCryptoKey: CryptoKey | null = null;
+  keyFingerprint: string | null = null;
+
+  private readonly fftSize = 256;
+  private readonly hann = makeHannWindow(256);
+  private ncoPhaseIdx = 0;
+
+  private lp1 = new ComplexBiquad();
+  private lp2 = new ComplexBiquad();
+  private lp3 = new ComplexBiquad();
+  private prevBbR = 1;
+  private prevBbI = 0;
+  private maTail = new Float32Array(10);
+
+  private demodBuf = new Float32Array(0);
+  private envBuf = new Float32Array(0);
+
+  private readonly syncOffsets: Int32Array;
+  private readonly syncSpan: number;
+  private readonly syncTemplate: Float32Array;
+  private readonly syncBitsPm: Int8Array;
+  private readonly maxPacketSamples: number;
+
+  private messages: FlipperChatMessage[] = [];
+  private packets: FlipperRawPacket[] = [];
+  private rawLockedPayloads = new Map<number, Uint8Array>();
+  private replayCounters = new Map<string, number>();
+  private msgSeq = 0;
+  private pktSeq = 0;
+
+  private burstChunks: Uint8Array[] = [];
+  private burstLastMs = 0;
+  private burstFreqHz = 433_920_000;
+  private burstRssiSum = 0;
+  private burstSnrSum = 0;
+  private burstCfoSum = 0;
+  private burstPktCount = 0;
+  private burstFec = false;
+
+  private packetsRx = 0;
+  private crcOk = 0;
+  private fecRecoveredCount = 0;
+  private decryptedCount = 0;
+  private lockedCount = 0;
+  private plaintextCount = 0;
+  private replayCount = 0;
+  private lastRssiDb: number | null = null;
+  private lastSnrDb: number | null = null;
+  private lastCfoHz: number | null = null;
+  private noiseFloorDb = -75.0;
+  private peakDb = -75.0;
+
+  constructor(centerHz = 433_920_000, longRange = true) {
+    this.centerHz = centerHz;
+    this.longRange = longRange;
+    this.configureFilter();
+
+    const header = [0xaa, 0xaa, 0x46, 0x4c, 0x46, 0x4c];
+    this.syncBitsPm = new Int8Array(48);
+    const rawTpl = new Float32Array(48);
+    let mean = 0;
+    for (let i = 0; i < header.length; i++) {
+      for (let b = 0; b < 8; b++) {
+        const bit = (header[i] >> (7 - b)) & 1;
+        const val = bit ? 1 : -1;
+        const idx = i * 8 + b;
+        this.syncBitsPm[idx] = val;
+        rawTpl[idx] = val;
+        mean += val;
+      }
+    }
+    mean /= 48;
+    let normSq = 0;
+    for (let i = 0; i < 48; i++) {
+      rawTpl[i] -= mean;
+      normSq += rawTpl[i] * rawTpl[i];
+    }
+    const invNorm = 1 / Math.sqrt(normSq);
+    this.syncTemplate = new Float32Array(48);
+    for (let i = 0; i < 48; i++) {
+      this.syncTemplate[i] = rawTpl[i] * invNorm;
+    }
+
+    this.syncOffsets = new Int32Array(48);
+    for (let i = 0; i < 48; i++) {
+      this.syncOffsets[i] = Math.round(i * CHAT_SPS);
+    }
+    this.syncSpan = this.syncOffsets[47] + 1;
+    this.maxPacketSamples = Math.ceil((48 + (1 + CHAT_MAX_LEN + 2) * 8) * CHAT_SPS) + 32;
+  }
+
+  private configureFilter(): void {
+    const fc = this.longRange ? 32_000 : 48_000;
+    this.lp1.configureLowpass(fc, CHAT_IQ_RATE, 0.5176);
+    this.lp2.configureLowpass(fc, CHAT_IQ_RATE, 0.7071);
+    this.lp3.configureLowpass(fc, CHAT_IQ_RATE, 1.9319);
+    this.lp1.reset();
+    this.lp2.reset();
+    this.lp3.reset();
+  }
+
+  resetStream(centerHz: number, longRange: boolean): void {
+    this.centerHz = centerHz;
+    if (this.longRange !== longRange) {
+      this.longRange = longRange;
+    }
+    this.configureFilter();
+    this.ncoPhaseIdx = 0;
+    this.prevBbR = 1;
+    this.prevBbI = 0;
+    this.maTail.fill(0);
+    this.demodBuf = new Float32Array(0);
+    this.envBuf = new Float32Array(0);
+    this.running = true;
+  }
+
+  setLongRange(longRange: boolean): void {
+    if (this.longRange !== longRange) {
+      this.longRange = longRange;
+      this.configureFilter();
+    }
+  }
+
+  async updateCrypto(mode: FlipperEncryptionMode, secret = ''): Promise<void> {
+    const trimmed = secret.trim();
+    if (mode === 'none' || !trimmed) {
+      this.encryptionMode = 'none';
+      this.aesCryptoKey = null;
+      this.keyFingerprint = null;
+      return;
+    }
+    let keyBytes: Uint8Array;
+    if (mode === 'password') {
+      const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(secret));
+      keyBytes = new Uint8Array(digest);
+    } else if (mode === 'hex') {
+      keyBytes = hexToBytes(trimmed);
+    } else {
+      throw new Error(`Unsupported encryption mode: ${mode}`);
+    }
+
+    const keyCopy = new Uint8Array(keyBytes);
+    this.aesCryptoKey = await crypto.subtle.importKey(
+      'raw',
+      keyCopy,
+      { name: 'AES-GCM' },
+      false,
+      ['decrypt']
+    );
+    const fpDigest = new Uint8Array(await crypto.subtle.digest('SHA-256', keyCopy));
+    this.keyFingerprint = bytesToHex(fpDigest, 4);
+    this.encryptionMode = mode;
+    await this.retroactiveUnlock();
+  }
+
+  clear(): void {
+    this.messages = [];
+    this.packets = [];
+    this.rawLockedPayloads.clear();
+    this.replayCounters.clear();
+    this.burstChunks = [];
+    this.burstPktCount = 0;
+    this.packetsRx = 0;
+    this.crcOk = 0;
+    this.fecRecoveredCount = 0;
+    this.decryptedCount = 0;
+    this.lockedCount = 0;
+    this.plaintextCount = 0;
+    this.replayCount = 0;
+    this.lastRssiDb = null;
+    this.lastSnrDb = null;
+    this.lastCfoHz = null;
+  }
+
+  private sampleInterp(arr: Float32Array, pos: number): number {
+    const idx = Math.floor(pos);
+    if (idx < 0) return arr[0];
+    if (idx + 1 >= arr.length) return arr[arr.length - 1];
+    const frac = pos - idx;
+    return arr[idx] * (1 - frac) + arr[idx + 1] * frac;
+  }
+
+  private tryDecodeAt(
+    basePos: number
+  ): { payload: Uint8Array; fecRecovered: boolean; rssiDb: number; snrDb: number; cfoHz: number; endPos: number } | null {
+    if (basePos + 8 * CHAT_SPS >= this.demodBuf.length) return null;
+    const syncStart = basePos - 48 * CHAT_SPS;
+    if (syncStart < 0) return null;
+
+    const syncVals = new Float64Array(48);
+    let posSum = 0;
+    let posCnt = 0;
+    let negSum = 0;
+    let negCnt = 0;
+    for (let k = 0; k < 48; k++) {
+      const v = this.sampleInterp(this.demodBuf, syncStart + k * CHAT_SPS);
+      syncVals[k] = v;
+      if (this.syncBitsPm[k] > 0) {
+        posSum += v;
+        posCnt++;
+      } else {
+        negSum += v;
+        negCnt++;
+      }
+    }
+    const meanPos = posSum / Math.max(1, posCnt);
+    const meanNeg = negSum / Math.max(1, negCnt);
+    const dcBias = 0.5 * (meanPos + meanNeg);
+    const devAmp = 0.5 * (meanPos - meanNeg);
+    if (devAmp <= 0.08) return null;
+
+    let noiseSq = 0;
+    for (let k = 0; k < 48; k++) {
+      const exp = dcBias + this.syncBitsPm[k] * devAmp;
+      const err = syncVals[k] - exp;
+      noiseSq += err * err;
+    }
+    const noiseVar = noiseSq / 48;
+    const snrDb = 10 * Math.log10(Math.max(1e-6, (devAmp * devAmp) / Math.max(1e-6, noiseVar)));
+    const cfoHz = dcBias * (CHAT_BB_RATE / (2 * Math.PI));
+
+    const timingOffsets = this.longRange ? [0, -0.35, 0.35] : [0];
+    for (const dt of timingOffsets) {
+      const bit0Pos = basePos + dt;
+      if (bit0Pos + 8 * CHAT_SPS >= this.demodBuf.length) continue;
+
+      let pktLen = 0;
+      const lenSoft = new Float64Array(8);
+      for (let k = 0; k < 8; k++) {
+        const sv = this.sampleInterp(this.demodBuf, bit0Pos + k * CHAT_SPS) - dcBias;
+        lenSoft[k] = Math.abs(sv);
+        pktLen = (pktLen << 1) | (sv > 0 ? 1 : 0);
+      }
+
+      const candidates: [number, number][] = [[pktLen, -1]];
+      if ((pktLen < 1 || pktLen > CHAT_MAX_LEN) && this.longRange) {
+        const lenIdx = [0, 1, 2, 3, 4, 5, 6, 7].sort((a, b) => lenSoft[a] - lenSoft[b]).slice(0, 3);
+        for (const fi of lenIdx) {
+          const alt = pktLen ^ (1 << (7 - fi));
+          if (alt >= 1 && alt <= CHAT_MAX_LEN) {
+            candidates.push([alt, fi]);
+          }
+        }
+      }
+
+      for (const [candLen, preFlip] of candidates) {
+        if (candLen < 1 || candLen > CHAT_MAX_LEN) continue;
+        const totalBits = (1 + candLen + 2) * 8;
+        const endPos = bit0Pos + (totalBits - 1) * CHAT_SPS;
+        if (endPos >= this.demodBuf.length) continue;
+
+        const softVals = new Float64Array(totalBits);
+        const bits = new Uint8Array(totalBits);
+        for (let k = 0; k < totalBits; k++) {
+          const sv = this.sampleInterp(this.demodBuf, bit0Pos + k * CHAT_SPS) - dcBias;
+          softVals[k] = sv;
+          bits[k] = sv > 0 ? 1 : 0;
+        }
+        if (preFlip >= 0) bits[preFlip] ^= 1;
+
+        const packBytes = (): Uint8Array => {
+          const out = new Uint8Array(1 + candLen + 2);
+          for (let i = 0; i < out.length; i++) {
+            let v = 0;
+            const bBase = i * 8;
+            for (let j = 0; j < 8; j++) v = (v << 1) | bits[bBase + j];
+            out[i] = v;
+          }
+          return out;
+        };
+
+        let frame = packBytes();
+        let rxCrc = (frame[1 + candLen] << 8) | frame[2 + candLen];
+        let fecRecovered = preFlip >= 0;
+
+        if (crc16Cc1101(frame, 1 + candLen) !== rxCrc) {
+          if (!this.longRange) continue;
+          const indices = new Int32Array(totalBits);
+          for (let i = 0; i < totalBits; i++) indices[i] = i;
+          indices.sort((a, b) => Math.abs(softVals[a]) - Math.abs(softVals[b]));
+          let recovered = false;
+          const lim = Math.min(16, totalBits);
+          for (let p = 0; p < lim; p++) {
+            const bi = indices[p];
+            bits[bi] ^= 1;
+            const testFrame = packBytes();
+            const testCrc = (testFrame[1 + candLen] << 8) | testFrame[2 + candLen];
+            if (testFrame[0] === candLen && crc16Cc1101(testFrame, 1 + candLen) === testCrc) {
+              frame = testFrame;
+              rxCrc = testCrc;
+              recovered = true;
+              fecRecovered = true;
+              break;
+            }
+            bits[bi] ^= 1;
+          }
+          if (!recovered) continue;
+        }
+
+        const payload = frame.slice(1, 1 + candLen);
+        const sIdx = Math.max(0, Math.floor(syncStart));
+        const eIdx = Math.min(this.envBuf.length, Math.floor(endPos) + 1);
+        let pwrSum = 0;
+        for (let i = sIdx; i < eIdx; i++) pwrSum += this.envBuf[i];
+        const meanPwr = eIdx > sIdx ? pwrSum / (eIdx - sIdx) : 1e-9;
+        const rssiDb = Math.max(-95, Math.min(0, 10 * Math.log10(Math.max(1e-12, meanPwr))));
+
+        return {
+          payload,
+          fecRecovered,
+          rssiDb: Math.round(rssiDb * 10) / 10,
+          snrDb: Math.round(snrDb * 10) / 10,
+          cfoHz: Math.round(cfoHz * 10) / 10,
+          endPos,
+        };
+      }
+    }
+    return null;
+  }
+
+  private splitSenderAndText(line: string): { sender: string; text: string } {
+    const cleaned = line.replace(/[\r\n\0]+$/g, '').trim();
+    const colon = cleaned.indexOf(':');
+    if (colon > 0 && colon <= 28) {
+      const prefix = cleaned.slice(0, colon).trim();
+      const rest = cleaned.slice(colon + 1).trimStart();
+      if (prefix.length > 0 && /^[\x20-\x7e]+$/.test(prefix)) {
+        return { sender: prefix, text: rest };
+      }
+    }
+    return { sender: 'Flipper Peer', text: cleaned };
+  }
+
+  private looksPrintableText(raw: Uint8Array): boolean {
+    if (raw.length === 0) return false;
+    let ok = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const b = raw[i];
+      if (b === 9 || b === 10 || b === 13 || (b >= 32 && b <= 126)) ok++;
+    }
+    return ok / raw.length >= 0.85;
+  }
+
+  private async tryDecryptEsubghz(
+    raw: Uint8Array
+  ): Promise<{ text: string; runIdHex: string; counter: number; replayWarn: boolean } | null> {
+    if (!this.aesCryptoKey) return null;
+
+    // Layout A: run_id(8) || counter(4 BE) || iv(12) || tag(16) || ciphertext(>=1)
+    if (raw.length >= 41) {
+      const runId = raw.slice(0, 8);
+      const ctrBytes = raw.slice(8, 12);
+      const iv = raw.slice(12, 24);
+      const tag = raw.slice(24, 40);
+      const ct = raw.slice(40);
+      const combined = new Uint8Array(ct.length + tag.length);
+      combined.set(ct, 0);
+      combined.set(tag, ct.length);
+      const aad = new Uint8Array(12);
+      aad.set(runId, 0);
+      aad.set(ctrBytes, 8);
+      try {
+        const ptBuf = await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv, additionalData: aad, tagLength: 128 },
+          this.aesCryptoKey,
+          combined
+        );
+        const runHex = bytesToHex(runId);
+        const counter =
+          ((ctrBytes[0] << 24) | (ctrBytes[1] << 16) | (ctrBytes[2] << 8) | ctrBytes[3]) >>> 0;
+        const prev = this.replayCounters.get(runHex);
+        const replayWarn = prev !== undefined && counter <= prev;
+        if (prev === undefined || counter > prev) {
+          this.replayCounters.set(runHex, counter);
+        }
+        const text = new TextDecoder().decode(ptBuf).replace(/[\r\n\0]+$/g, '').trim();
+        return { text, runIdHex: runHex, counter, replayWarn };
+      } catch {
+        // try fallback layout
+      }
+    }
+
+    // Layout B: iv(12) || tag(16) || ciphertext, run_id(8)||counter(4) inside plaintext
+    if (raw.length >= 29) {
+      const iv = raw.slice(0, 12);
+      const tag = raw.slice(12, 28);
+      const ct = raw.slice(28);
+      const combined = new Uint8Array(ct.length + tag.length);
+      combined.set(ct, 0);
+      combined.set(tag, ct.length);
+      try {
+        const ptBytes = new Uint8Array(
+          await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv, tagLength: 128 },
+            this.aesCryptoKey,
+            combined
+          )
+        );
+        if (ptBytes.length > 12) {
+          const runId = ptBytes.slice(0, 8);
+          const runHex = bytesToHex(runId);
+          const counter =
+            ((ptBytes[8] << 24) | (ptBytes[9] << 16) | (ptBytes[10] << 8) | ptBytes[11]) >>> 0;
+          const prev = this.replayCounters.get(runHex);
+          const replayWarn = prev !== undefined && counter <= prev;
+          if (prev === undefined || counter > prev) {
+            this.replayCounters.set(runHex, counter);
+          }
+          const text = new TextDecoder().decode(ptBytes.slice(12)).replace(/[\r\n\0]+$/g, '').trim();
+          return { text, runIdHex: runHex, counter, replayWarn };
+        }
+        const text = new TextDecoder().decode(ptBytes).replace(/[\r\n\0]+$/g, '').trim();
+        return { text, runIdHex: '', counter: 0, replayWarn: false };
+      } catch {
+        // invalid tag
+      }
+    }
+
+    return null;
+  }
+
+  private pushMessage(msg: FlipperChatMessage): void {
+    this.messages.push(msg);
+    if (this.messages.length > CHAT_MAX_HISTORY) {
+      const dropped = this.messages.shift();
+      if (dropped) this.rawLockedPayloads.delete(dropped.id);
+    }
+  }
+
+  private async emitMessage(
+    raw: Uint8Array,
+    freqHz: number,
+    rssiDb: number,
+    snrDb: number,
+    cfoHz: number,
+    pktCount: number,
+    fecRecovered: boolean,
+    tsSec: number
+  ): Promise<void> {
+    if (raw.length === 0) return;
+
+    if (this.aesCryptoKey) {
+      const dec = await this.tryDecryptEsubghz(raw);
+      if (dec) {
+        const { sender, text } = this.splitSenderAndText(dec.text);
+        this.msgSeq++;
+        this.decryptedCount++;
+        if (dec.replayWarn) this.replayCount++;
+        this.pushMessage({
+          id: this.msgSeq,
+          ts: tsSec,
+          sender,
+          text,
+          status: 'decrypted',
+          frequency_hz: freqHz,
+          rssi_db: rssiDb,
+          snr_db: snrDb,
+          cfo_hz: cfoHz,
+          packet_count: pktCount,
+          fec_recovered: fecRecovered,
+          replay_warning: dec.replayWarn,
+          run_id: dec.runIdHex || null,
+          counter: dec.runIdHex ? dec.counter : null,
+          raw_hex: bytesToHex(raw, 64),
+          byte_len: raw.length,
+        });
+        return;
+      }
+    }
+
+    if (this.looksPrintableText(raw)) {
+      const decoded = new TextDecoder().decode(raw);
+      const lines = decoded.split(/\r?\n/).filter((ln) => ln.replace(/\0/g, '').trim().length > 0);
+      for (const ln of lines) {
+        const { sender, text } = this.splitSenderAndText(ln);
+        this.msgSeq++;
+        this.plaintextCount++;
+        this.pushMessage({
+          id: this.msgSeq,
+          ts: tsSec,
+          sender,
+          text,
+          status: 'plaintext',
+          frequency_hz: freqHz,
+          rssi_db: rssiDb,
+          snr_db: snrDb,
+          cfo_hz: cfoHz,
+          packet_count: pktCount,
+          fec_recovered: fecRecovered,
+          replay_warning: false,
+          run_id: null,
+          counter: null,
+          raw_hex: bytesToHex(raw, 64),
+          byte_len: raw.length,
+        });
+      }
+      return;
+    }
+
+    this.msgSeq++;
+    const msgId = this.msgSeq;
+    this.lockedCount++;
+    this.rawLockedPayloads.set(msgId, raw);
+    const runPreview = raw.length >= 12 ? bytesToHex(raw, 8) : null;
+    const ctrPreview =
+      raw.length >= 12 ? ((raw[8] << 24) | (raw[9] << 16) | (raw[10] << 8) | raw[11]) >>> 0 : null;
+    this.pushMessage({
+      id: msgId,
+      ts: tsSec,
+      sender: 'Encrypted Node',
+      text: this.aesCryptoKey
+        ? 'Encrypted payload — key did not match GCM tag.'
+        : 'Encrypted esubghz_chat message — enter password or hex key to unlock.',
+      status: 'locked',
+      frequency_hz: freqHz,
+      rssi_db: rssiDb,
+      snr_db: snrDb,
+      cfo_hz: cfoHz,
+      packet_count: pktCount,
+      fec_recovered: fecRecovered,
+      replay_warning: false,
+      run_id: runPreview,
+      counter: ctrPreview,
+      raw_hex: bytesToHex(raw, 96),
+      byte_len: raw.length,
+    });
+  }
+
+  private async retroactiveUnlock(): Promise<void> {
+    if (!this.aesCryptoKey || this.rawLockedPayloads.size === 0) return;
+    for (let i = 0; i < this.messages.length; i++) {
+      const msg = this.messages[i];
+      if (msg.status !== 'locked') continue;
+      const raw = this.rawLockedPayloads.get(msg.id);
+      if (!raw) continue;
+      const dec = await this.tryDecryptEsubghz(raw);
+      if (dec) {
+        const { sender, text } = this.splitSenderAndText(dec.text);
+        this.lockedCount = Math.max(0, this.lockedCount - 1);
+        this.decryptedCount++;
+        if (dec.replayWarn) this.replayCount++;
+        this.messages[i] = {
+          ...msg,
+          sender,
+          text,
+          status: 'decrypted',
+          replay_warning: dec.replayWarn,
+          run_id: dec.runIdHex || msg.run_id,
+          counter: dec.runIdHex ? dec.counter : msg.counter,
+        };
+        this.rawLockedPayloads.delete(msg.id);
+      }
+    }
+  }
+
+  async flushBurst(force = false, nowMs = Date.now()): Promise<boolean> {
+    if (this.burstChunks.length === 0) return false;
+    if (!force && nowMs - this.burstLastMs < CHAT_BURST_MS) return false;
+
+    let totalLen = 0;
+    for (const c of this.burstChunks) totalLen += c.length;
+    const merged = new Uint8Array(totalLen);
+    let off = 0;
+    for (const c of this.burstChunks) {
+      merged.set(c, off);
+      off += c.length;
+    }
+
+    const n = Math.max(1, this.burstPktCount);
+    await this.emitMessage(
+      merged,
+      this.burstFreqHz,
+      Math.round((this.burstRssiSum / n) * 10) / 10,
+      Math.round((this.burstSnrSum / n) * 10) / 10,
+      Math.round((this.burstCfoSum / n) * 10) / 10,
+      n,
+      this.burstFec,
+      this.burstLastMs / 1000
+    );
+
+    this.burstChunks = [];
+    this.burstPktCount = 0;
+    this.burstRssiSum = 0;
+    this.burstSnrSum = 0;
+    this.burstCfoSum = 0;
+    this.burstFec = false;
+    return true;
+  }
+
+  async processUint8Iq(
+    rawBytes: Uint8Array
+  ): Promise<{ waterfall: WaterfallFrame | null; hadActivity: boolean }> {
+    const nSamp = rawBytes.length >> 1;
+    if (nSamp < 8) return { waterfall: null, hadActivity: false };
+
+    let meanI = 0;
+    let meanQ = 0;
+    const iqR = new Float32Array(nSamp);
+    const iqI = new Float32Array(nSamp);
+    for (let k = 0; k < nSamp; k++) {
+      const iVal = (rawBytes[k * 2] - 127.5) / 128;
+      const qVal = (rawBytes[k * 2 + 1] - 127.5) / 128;
+      iqR[k] = iVal;
+      iqI[k] = qVal;
+      meanI += iVal;
+      meanQ += qVal;
+    }
+    meanI /= nSamp;
+    meanQ /= nSamp;
+
+    // Exact -fs/4 (-64 kHz) complex shift
+    const shiftR = new Float32Array(nSamp);
+    const shiftI = new Float32Array(nSamp);
+    let phase = this.ncoPhaseIdx;
+    for (let k = 0; k < nSamp; k++) {
+      const r = iqR[k] - meanI;
+      const im = iqI[k] - meanQ;
+      const p = phase & 3;
+      if (p === 0) {
+        shiftR[k] = r;
+        shiftI[k] = im;
+      } else if (p === 1) {
+        shiftR[k] = im;
+        shiftI[k] = -r;
+      } else if (p === 2) {
+        shiftR[k] = -r;
+        shiftI[k] = -im;
+      } else {
+        shiftR[k] = -im;
+        shiftI[k] = r;
+      }
+      phase++;
+    }
+    this.ncoPhaseIdx = phase & 3;
+
+    // 256-bin FFT waterfall
+    let wfFrame: WaterfallFrame | null = null;
+    if (nSamp >= this.fftSize) {
+      const nSegs = Math.min(8, Math.floor(nSamp / this.fftSize));
+      const pwrAvg = new Float32Array(this.fftSize);
+      const re = new Float32Array(this.fftSize);
+      const im = new Float32Array(this.fftSize);
+      const half = this.fftSize >> 1;
+      const invNormSq = 1 / (this.hann.norm * this.hann.norm);
+      for (let s = 0; s < nSegs; s++) {
+        const base = s * this.fftSize;
+        for (let k = 0; k < this.fftSize; k++) {
+          const w = this.hann.win[k];
+          re[k] = shiftR[base + k] * w;
+          im[k] = shiftI[base + k] * w;
+        }
+        fft(re, im, false);
+        for (let k = 0; k < this.fftSize; k++) {
+          const sh = (k + half) % this.fftSize;
+          pwrAvg[sh] += (re[k] * re[k] + im[k] * im[k]) * invNormSq;
+        }
+      }
+      const bins = new Array<number>(this.fftSize);
+      const sortedDb = new Float32Array(this.fftSize);
+      let peak = -120;
+      for (let k = 0; k < this.fftSize; k++) {
+        const db = 10 * Math.log10(pwrAvg[k] / nSegs + 1e-12);
+        sortedDb[k] = db;
+        if (db > peak) peak = db;
+        bins[k] = Math.max(0, Math.min(255, Math.round(((db + 75) / 70) * 255)));
+      }
+      sortedDb.sort();
+      this.noiseFloorDb = Math.round(sortedDb[this.fftSize >> 1] * 10) / 10;
+      this.peakDb = Math.round(peak * 10) / 10;
+      wfFrame = {
+        type: 'waterfall',
+        center_hz: this.centerHz,
+        span_hz: CHAT_IQ_RATE,
+        bandwidth_hz: this.longRange ? 64_000 : 96_000,
+        min_db: -75,
+        max_db: -5,
+        bins,
+      };
+    }
+
+    // 6th-order lowpass + decimate by 2 -> 128 kS/s + quadrature discriminator + 11-tap MA
+    const bbLen = nSamp >> 1;
+    const dphi = new Float32Array(bbLen);
+    const newEnv = new Float32Array(bbLen);
+    let bbIdx = 0;
+    for (let k = 0; k < nSamp; k++) {
+      this.lp1.process(shiftR[k], shiftI[k]);
+      this.lp2.process(this.lp1.outR, this.lp1.outI);
+      this.lp3.process(this.lp2.outR, this.lp2.outI);
+      if ((k & 1) === 0 && bbIdx < bbLen) {
+        const br = this.lp3.outR;
+        const bi = this.lp3.outI;
+        newEnv[bbIdx] = br * br + bi * bi;
+        const dot = br * this.prevBbR + bi * this.prevBbI;
+        const cross = bi * this.prevBbR - br * this.prevBbI;
+        dphi[bbIdx] = Math.atan2(cross, dot);
+        this.prevBbR = br;
+        this.prevBbI = bi;
+        bbIdx++;
+      }
+    }
+
+    const joined = new Float32Array(10 + bbLen);
+    joined.set(this.maTail, 0);
+    joined.set(dphi, 10);
+    this.maTail.set(dphi.subarray(Math.max(0, bbLen - 10)));
+
+    const newMa = new Float32Array(bbLen);
+    let winSum = 0;
+    for (let i = 0; i < 10; i++) winSum += joined[i];
+    for (let i = 0; i < bbLen; i++) {
+      winSum += joined[i + 10];
+      newMa[i] = winSum / 11;
+      winSum -= joined[i];
+    }
+
+    const prevLen = this.demodBuf.length;
+    const nextDemod = new Float32Array(prevLen + bbLen);
+    nextDemod.set(this.demodBuf, 0);
+    nextDemod.set(newMa, prevLen);
+    this.demodBuf = nextDemod;
+
+    const nextEnv = new Float32Array(prevLen + bbLen);
+    nextEnv.set(this.envBuf, 0);
+    nextEnv.set(newEnv, prevLen);
+    this.envBuf = nextEnv;
+
+    let hadActivity = false;
+    let decodedUntil = 0;
+    const nowMs = Date.now();
+
+    if (this.demodBuf.length > this.syncSpan + 16) {
+      const scanLimit = this.demodBuf.length - this.syncSpan - 8;
+      let pos = 0;
+      while (pos < scanLimit) {
+        let segMean = 0;
+        for (let k = 0; k < 48; k++) segMean += this.demodBuf[pos + this.syncOffsets[k]];
+        segMean /= 48;
+
+        let dot = 0;
+        let sq = 0;
+        for (let k = 0; k < 48; k++) {
+          const v = this.demodBuf[pos + this.syncOffsets[k]] - segMean;
+          sq += v * v;
+          dot += v * this.syncTemplate[k];
+        }
+        const denom = Math.sqrt(sq);
+        if (denom > 1e-4 && dot / denom >= 0.62) {
+          let bestPos = pos;
+          let bestCorr = dot / denom;
+          const lo = Math.max(0, pos - 3);
+          const hi = Math.min(scanLimit - 1, pos + 3);
+          for (let cand = lo; cand <= hi; cand++) {
+            let cm = 0;
+            for (let k = 0; k < 48; k++) cm += this.demodBuf[cand + this.syncOffsets[k]];
+            cm /= 48;
+            let cd = 0;
+            let csq = 0;
+            for (let k = 0; k < 48; k++) {
+              const v = this.demodBuf[cand + this.syncOffsets[k]] - cm;
+              csq += v * v;
+              cd += v * this.syncTemplate[k];
+            }
+            const cden = Math.sqrt(csq);
+            if (cden > 1e-4 && cd / cden > bestCorr) {
+              bestCorr = cd / cden;
+              bestPos = cand;
+            }
+          }
+
+          const syncEnd = bestPos + 48 * CHAT_SPS;
+          let decoded = null;
+          for (const sub of [0, -0.5, 0.5]) {
+            decoded = this.tryDecodeAt(syncEnd + sub);
+            if (decoded) break;
+          }
+          if (decoded) {
+            hadActivity = true;
+            this.packetsRx++;
+            this.crcOk++;
+            if (decoded.fecRecovered) this.fecRecoveredCount++;
+            this.lastRssiDb = decoded.rssiDb;
+            this.lastSnrDb = decoded.snrDb;
+            this.lastCfoHz = decoded.cfoHz;
+
+            this.pktSeq++;
+            let ascii = '';
+            const prevLenAscii = Math.min(decoded.payload.length, 48);
+            for (let i = 0; i < prevLenAscii; i++) {
+              const b = decoded.payload[i];
+              ascii += b >= 32 && b <= 126 ? String.fromCharCode(b) : '.';
+            }
+            this.packets.push({
+              id: this.pktSeq,
+              ts: nowMs / 1000,
+              frequency_hz: this.centerHz,
+              length: decoded.payload.length,
+              crc_ok: true,
+              fec_recovered: decoded.fecRecovered,
+              rssi_db: decoded.rssiDb,
+              snr_db: decoded.snrDb,
+              cfo_hz: decoded.cfoHz,
+              hex: bytesToHex(decoded.payload),
+              ascii,
+            });
+            if (this.packets.length > CHAT_MAX_HISTORY) this.packets.shift();
+
+            if (this.burstChunks.length > 0 && nowMs - this.burstLastMs >= CHAT_BURST_MS) {
+              await this.flushBurst(true, nowMs);
+            }
+            this.burstChunks.push(decoded.payload);
+            this.burstLastMs = nowMs;
+            this.burstFreqHz = this.centerHz;
+            this.burstRssiSum += decoded.rssiDb;
+            this.burstSnrSum += decoded.snrDb;
+            this.burstCfoSum += decoded.cfoHz;
+            this.burstPktCount++;
+            this.burstFec = this.burstFec || decoded.fecRecovered;
+
+            // Immediate flush if encrypted burst authenticates or plaintext ends with newline
+            let mergedLen = 0;
+            for (const c of this.burstChunks) mergedLen += c.length;
+            const merged = new Uint8Array(mergedLen);
+            let mOff = 0;
+            for (const c of this.burstChunks) {
+              merged.set(c, mOff);
+              mOff += c.length;
+            }
+            if (this.aesCryptoKey && (await this.tryDecryptEsubghz(merged))) {
+              await this.flushBurst(true, nowMs);
+            } else if (
+              !this.aesCryptoKey &&
+              merged.includes(10) &&
+              this.looksPrintableText(merged)
+            ) {
+              await this.flushBurst(true, nowMs);
+            }
+
+            const nextPos = Math.max(pos + 2, Math.floor(decoded.endPos) + 1);
+            decodedUntil = Math.max(decodedUntil, nextPos);
+            pos = nextPos;
+            continue;
+          }
+        }
+        pos += 2;
+      }
+    }
+
+    const drop = Math.max(decodedUntil, Math.max(0, this.demodBuf.length - this.maxPacketSamples));
+    if (drop > 0) {
+      this.demodBuf = this.demodBuf.slice(drop);
+      this.envBuf = this.envBuf.slice(drop);
+    }
+
+    if (await this.flushBurst(false, nowMs)) {
+      hadActivity = true;
+    }
+
+    return { waterfall: wfFrame, hadActivity };
+  }
+
+  snapshot(): FlipperChatSnapshot {
+    return {
+      running: this.running,
+      receive_only: true,
+      frequency_hz: this.centerHz,
+      long_range: this.longRange,
+      encryption_mode: this.encryptionMode,
+      key_configured: this.aesCryptoKey !== null,
+      key_fingerprint: this.keyFingerprint,
+      stats: {
+        packets_rx: this.packetsRx,
+        crc_ok: this.crcOk,
+        fec_recovered: this.fecRecoveredCount,
+        decrypted_count: this.decryptedCount,
+        locked_count: this.lockedCount,
+        plaintext_count: this.plaintextCount,
+        replay_count: this.replayCount,
+        last_rssi_db: this.lastRssiDb,
+        last_snr_db: this.lastSnrDb,
+        last_cfo_hz: this.lastCfoHz,
+        noise_floor_db: this.noiseFloorDb,
+        peak_db: this.peakDb,
+      },
+      messages: [...this.messages],
+      packets: [...this.packets].reverse(),
+    };
+  }
 }

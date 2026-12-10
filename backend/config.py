@@ -181,6 +181,8 @@ def resolve_antenna_band(app_mode: str, freq_hz: int | None = None) -> str:
         return "marine"
     if app_mode == "gps":
         return "gps"
+    if app_mode == "chat":
+        return "subghz"
     if freq_hz is not None:
         if freq_hz < 30_000_000:
             return "hf"
@@ -203,6 +205,17 @@ def get_antenna_coach(app_mode: str, freq_hz: int | None = None) -> Dict[str, An
     band = resolve_antenna_band(app_mode, freq_hz)
     profiles = presets.get("antenna_profiles", {})
     profile = dict(profiles.get(band) or profiles["airband"])
+    if band == "subghz" and freq_hz is not None and freq_hz > 0:
+        freq_mhz = freq_hz / 1_000_000.0
+        leg_cm = round(max(4.5, min(100.0, 7125.0 / freq_mhz)), 1)
+        leg_in = round(leg_cm / 2.54, 1)
+        profile["freq_range_mhz"] = f"{freq_mhz:.2f} MHz"
+        profile["label"] = f"Sub-GHz Flipper Chat ({freq_mhz:.2f} MHz)"
+        profile["leg_cm_target"] = leg_cm
+        profile["leg_cm_min"] = round(max(4.0, leg_cm * 0.96), 1)
+        profile["leg_cm_max"] = round(min(105.0, leg_cm * 1.04), 1)
+        profile["leg_in"] = f"~{leg_in} in"
+        profile["leg_ratio"] = round(max(0.05, min(1.0, leg_cm / 100.0)), 2)
     profile["active_mode"] = app_mode
     profile["tuned_freq_hz"] = freq_hz
     profile["upconverter_active"] = bool(freq_hz is not None and freq_hz < 28_800_000)

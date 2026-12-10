@@ -23,6 +23,7 @@ from backend.config import (
     load_presets,
 )
 from backend.enrichment import enrich_aircraft, enrich_vessel, lookup_ip_location
+from backend.flipper_chat_service import FlipperChatService
 from backend.gps_service import GpsService
 from backend.hardware_manager import HardwareManager
 from backend.host_relay_client import HostRelayClient
@@ -60,6 +61,21 @@ class LocationRequest(BaseModel):
     source: str = Field(default="browser")
 
 
+class ChatStartRequest(BaseModel):
+    frequency_hz: int = Field(default=433_920_000, ge=500_000, le=1_766_000_000)
+    gain_db: Optional[float] = Field(default=None, ge=0.0, le=49.6)
+    bias_t: Optional[bool] = None
+    long_range: bool = True
+    encryption_mode: Optional[str] = None
+    secret: Optional[str] = None
+
+
+class ChatConfigRequest(BaseModel):
+    long_range: Optional[bool] = None
+    encryption_mode: Optional[str] = None
+    secret: Optional[str] = None
+
+
 hw = HardwareManager()
 
 
@@ -77,6 +93,7 @@ adsb = AdsbService(on_error=_handle_decoder_error)
 ais = AisService(on_error=_handle_decoder_error)
 radio = RadioService(on_error=_handle_decoder_error)
 gps = GpsService(on_error=_handle_decoder_error)
+flipper_chat = FlipperChatService(on_error=_handle_decoder_error)
 tracker = TrackerService()
 _tracker_queues: set[asyncio.Queue[Dict[str, Any]]] = set()
 
@@ -105,6 +122,7 @@ hw.register_stop_callback("adsb", adsb.stop)
 hw.register_stop_callback("ais", ais.stop)
 hw.register_stop_callback("radio", radio.stop)
 hw.register_stop_callback("gps", gps.stop)
+hw.register_stop_callback("chat", flipper_chat.stop)
 
 
 async def _status_monitor_loop() -> None:
@@ -141,6 +159,7 @@ async def lifespan(_: FastAPI):
             ais=ais,
             radio=radio,
             gps=gps,
+            flipper_chat=flipper_chat,
             host_name=os.environ.get("HK_SDR_HOST_NAME", "").strip() or None,
         )
         relay_client.start()
@@ -372,6 +391,61 @@ async def start_gps(req: ModeStartRequest | None = None) -> Dict[str, Any]:
     return {"status": hw.snapshot(), "gps": gps.snapshot()}
 
 
+@app.post("/api/mode/chat")
+async def start_chat(req: ChatStartRequest | None = None) -> Dict[str, Any]:
+    req = req or ChatStartRequest()
+    async with hw.lock():
+        default_gain = float(get_antenna_coach("chat", req.frequency_hz)["gain_default_db"])
+        gain = req.gain_db if req.gain_db is not None else (hw.gain_db if hw.mode == "chat" else default_gain)
+        try:
+            await hw.prepare_mode_transition("chat", gain_db=gain, bias_t=req.bias_t)
+            hw.mode = "chat"
+            hw.chat_freq_hz = int(req.frequency_hz)
+            iq_rate = await flipper_chat.start(
+                frequency_hz=req.frequency_hz,
+                gain_db=hw.gain_db,
+                bias_t=hw.bias_t,
+                long_range=req.long_range,
+                encryption_mode=req.encryption_mode,
+                secret=req.secret,
+            )
+            hw.sample_rate_hz = iq_rate
+        except ValueError as exc:
+            hw.mode = "idle"
+            await hw.notify()
+            raise HTTPException(status_code=400, detail=str(exc))
+        except Exception as exc:
+            hw.report_decoder_error(str(exc))
+            hw.mode = "idle"
+            await hw.notify()
+            raise HTTPException(status_code=409, detail=hw.last_error or str(exc))
+    await hw.notify()
+    return {"status": hw.snapshot(), "chat": flipper_chat.snapshot()}
+
+
+@app.post("/api/chat/config")
+async def update_chat_config(req: ChatConfigRequest) -> Dict[str, Any]:
+    try:
+        snap = await flipper_chat.update_config(
+            long_range=req.long_range,
+            encryption_mode=req.encryption_mode,
+            secret=req.secret,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"chat": snap}
+
+
+@app.post("/api/chat/clear")
+async def clear_chat_history() -> Dict[str, Any]:
+    return {"chat": await flipper_chat.clear()}
+
+
+@app.get("/api/chat/snapshot")
+async def get_chat_snapshot() -> Dict[str, Any]:
+    return flipper_chat.snapshot()
+
+
 @app.post("/api/gps/locate")
 async def temporary_gps_locate() -> Dict[str, Any]:
     """Pause ADS-B or AIS temporarily, run a V4L 1575.42 MHz GPS L1 scan, then resume."""
@@ -392,7 +466,7 @@ async def temporary_gps_locate() -> Dict[str, Any]:
             raise HTTPException(status_code=409, detail=hw.last_error or str(exc))
 
         resumed_mode = "idle"
-        if prev_mode in ("adsb", "ais", "radio"):
+        if prev_mode in ("adsb", "ais", "radio", "chat"):
             try:
                 await hw.prepare_mode_transition(prev_mode, gain_db=prev_gain)
                 hw.mode = prev_mode
@@ -409,6 +483,14 @@ async def temporary_gps_locate() -> Dict[str, Any]:
                         squelch_db=hw.squelch_db,
                         bias_t=hw.bias_t,
                         eco_mode=hw.eco_mode,
+                    )
+                    hw.sample_rate_hz = iq_rate
+                elif prev_mode == "chat":
+                    iq_rate = await flipper_chat.start(
+                        frequency_hz=hw.chat_freq_hz,
+                        gain_db=hw.gain_db,
+                        bias_t=hw.bias_t,
+                        long_range=flipper_chat.snapshot()["long_range"],
                     )
                     hw.sample_rate_hz = iq_rate
                 resumed_mode = prev_mode
@@ -452,7 +534,7 @@ async def update_hardware_settings(req: HardwareSettingsRequest) -> Dict[str, An
                 radio.update_live_demod(hw.radio_mode, hw.bandwidth_hz, hw.squelch_db)
 
         current_mode = hw.mode
-        if need_restart and current_mode in ("adsb", "ais", "radio", "gps"):
+        if need_restart and current_mode in ("adsb", "ais", "radio", "gps", "chat"):
             try:
                 await hw.stop_all_decoders()
                 if current_mode == "adsb":
@@ -472,6 +554,14 @@ async def update_hardware_settings(req: HardwareSettingsRequest) -> Dict[str, An
                     hw.sample_rate_hz = iq_rate
                 elif current_mode == "gps":
                     await gps.start(gain_db=hw.gain_db, bias_t=hw.bias_t, eco_mode=hw.eco_mode)
+                elif current_mode == "chat":
+                    iq_rate = await flipper_chat.start(
+                        frequency_hz=hw.chat_freq_hz,
+                        gain_db=hw.gain_db,
+                        bias_t=hw.bias_t,
+                        long_range=flipper_chat.snapshot()["long_range"],
+                    )
+                    hw.sample_rate_hz = iq_rate
             except Exception as exc:
                 hw.report_decoder_error(str(exc))
                 hw.mode = "idle"
@@ -726,6 +816,7 @@ async def ws_waterfall(websocket: WebSocket) -> None:
         await queue.put(frame)
 
     radio.subscribe_waterfall(on_wf)
+    flipper_chat.subscribe_waterfall(on_wf)
     try:
         while True:
             frame = await queue.get()
@@ -734,6 +825,32 @@ async def ws_waterfall(websocket: WebSocket) -> None:
         pass
     finally:
         radio.unsubscribe_waterfall(on_wf)
+        flipper_chat.unsubscribe_waterfall(on_wf)
+
+
+@app.websocket("/ws/chat")
+async def ws_chat(websocket: WebSocket) -> None:
+    await websocket.accept()
+    queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=16)
+
+    async def on_chat(snap: Dict[str, Any]) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        await queue.put(snap)
+
+    flipper_chat.subscribe(on_chat)
+    try:
+        await websocket.send_text(json.dumps(flipper_chat.snapshot()))
+        while True:
+            snap = await queue.get()
+            await websocket.send_text(json.dumps(snap))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        flipper_chat.unsubscribe(on_chat)
 
 
 @app.websocket("/ws/gps")

@@ -42,6 +42,7 @@ class HostRelayClient:
         ais: Any,
         radio: Any,
         gps: Any,
+        flipper_chat: Any = None,
         host_name: Optional[str] = None,
     ) -> None:
         self.host_name = host_name or socket.gethostname()
@@ -52,6 +53,7 @@ class HostRelayClient:
         self.ais = ais
         self.radio = radio
         self.gps = gps
+        self.flipper_chat = flipper_chat
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event = asyncio.Event()
 
@@ -92,39 +94,58 @@ class HostRelayClient:
                 pass
 
     async def _bridge_session(self, ws: Any) -> None:
-        send_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=96)
+        # Separate priority queue for chat/status/cmd_res so waterfall/audio never delay commands or messages
+        priority_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=64)
+        stream_queue: asyncio.Queue[Any] = asyncio.Queue(maxsize=6)
+        wake_event = asyncio.Event()
 
-        def enqueue(item: Any) -> None:
-            if send_queue.full():
+        def enqueue_priority(item: Any) -> None:
+            if priority_queue.full():
                 try:
-                    send_queue.get_nowait()
+                    priority_queue.get_nowait()
                 except asyncio.QueueEmpty:
                     pass
             try:
-                send_queue.put_nowait(item)
+                priority_queue.put_nowait(item)
             except asyncio.QueueFull:
                 pass
+            wake_event.set()
+
+        def enqueue_stream(item: Any) -> None:
+            if stream_queue.full():
+                try:
+                    stream_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    pass
+            try:
+                stream_queue.put_nowait(item)
+            except asyncio.QueueFull:
+                pass
+            wake_event.set()
 
         async def on_status(snap: Dict[str, Any]) -> None:
-            enqueue(json.dumps({"type": "status", "data": snap}))
+            enqueue_priority(json.dumps({"type": "status", "data": snap}))
 
         async def on_adsb(snap: Dict[str, Any]) -> None:
-            enqueue(json.dumps({"type": "adsb", "data": snap}))
+            enqueue_priority(json.dumps({"type": "adsb", "data": snap}))
 
         async def on_ais(snap: Dict[str, Any]) -> None:
-            enqueue(json.dumps({"type": "ais", "data": snap}))
+            enqueue_priority(json.dumps({"type": "ais", "data": snap}))
 
         async def on_wf(frame: Dict[str, Any]) -> None:
-            enqueue(json.dumps({"type": "waterfall", "data": frame}))
+            enqueue_stream(json.dumps({"type": "waterfall", "data": frame}))
 
         async def on_gps(snap: Dict[str, Any]) -> None:
-            enqueue(json.dumps({"type": "gps", "data": snap}))
+            enqueue_priority(json.dumps({"type": "gps", "data": snap}))
+
+        async def on_chat(snap: Dict[str, Any]) -> None:
+            enqueue_priority(json.dumps({"type": "chat", "data": snap}))
 
         async def on_bin(pcm_bytes: bytes) -> None:
-            enqueue(b"\x01" + pcm_bytes)
+            enqueue_stream(b"\x01" + pcm_bytes)
 
         async def on_meta(meta: Dict[str, Any]) -> None:
-            enqueue(json.dumps({"type": "audio_meta", "data": meta}))
+            enqueue_stream(json.dumps({"type": "audio_meta", "data": meta}))
 
         self.hw.subscribe(on_status)
         self.adsb.subscribe(on_adsb)
@@ -132,18 +153,32 @@ class HostRelayClient:
         self.radio.subscribe_waterfall(on_wf)
         self.gps.subscribe(on_gps)
         self.radio.subscribe(on_bin, on_meta)
+        if self.flipper_chat is not None:
+            self.flipper_chat.subscribe(on_chat)
+            self.flipper_chat.subscribe_waterfall(on_wf)
 
         # Send initial hello + snapshots
-        enqueue(json.dumps({"type": "hello", "data": {"host_name": self.host_name}}))
-        enqueue(json.dumps({"type": "status", "data": self.hw.snapshot()}))
-        enqueue(json.dumps({"type": "adsb", "data": self.adsb.snapshot()}))
-        enqueue(json.dumps({"type": "ais", "data": self.ais.snapshot()}))
-        enqueue(json.dumps({"type": "gps", "data": self.gps.snapshot()}))
+        enqueue_priority(json.dumps({"type": "hello", "data": {"host_name": self.host_name}}))
+        enqueue_priority(json.dumps({"type": "status", "data": self.hw.snapshot()}))
+        enqueue_priority(json.dumps({"type": "adsb", "data": self.adsb.snapshot()}))
+        enqueue_priority(json.dumps({"type": "ais", "data": self.ais.snapshot()}))
+        enqueue_priority(json.dumps({"type": "gps", "data": self.gps.snapshot()}))
+        if self.flipper_chat is not None:
+            enqueue_priority(json.dumps({"type": "chat", "data": self.flipper_chat.snapshot()}))
 
         async def sender() -> None:
             while True:
-                item = await send_queue.get()
-                await ws.send(item)
+                if not priority_queue.empty():
+                    item = priority_queue.get_nowait()
+                    await ws.send(item)
+                    continue
+                if not stream_queue.empty():
+                    item = stream_queue.get_nowait()
+                    await ws.send(item)
+                    continue
+                wake_event.clear()
+                if priority_queue.empty() and stream_queue.empty():
+                    await wake_event.wait()
 
         async def handle_cmd(msg: Dict[str, Any]) -> None:
             cmd_id = str(msg.get("id", ""))
@@ -158,7 +193,7 @@ class HostRelayClient:
                     resp_body = resp.json()
                 except Exception:
                     resp_body = {"detail": resp.text}
-                enqueue(
+                enqueue_priority(
                     json.dumps(
                         {
                             "type": "cmd_res",
@@ -169,7 +204,7 @@ class HostRelayClient:
                     )
                 )
             except Exception as exc:
-                enqueue(
+                enqueue_priority(
                     json.dumps(
                         {
                             "type": "cmd_res",
@@ -194,7 +229,7 @@ class HostRelayClient:
         async def heartbeat() -> None:
             while True:
                 await asyncio.sleep(15.0)
-                enqueue('{"type":"ping"}')
+                enqueue_priority('{"type":"ping"}')
 
         sender_task = asyncio.create_task(sender())
         receiver_task = asyncio.create_task(receiver())
@@ -220,3 +255,6 @@ class HostRelayClient:
             self.radio.unsubscribe_waterfall(on_wf)
             self.gps.unsubscribe(on_gps)
             self.radio.unsubscribe(on_bin, on_meta)
+            if self.flipper_chat is not None:
+                self.flipper_chat.unsubscribe(on_chat)
+                self.flipper_chat.unsubscribe_waterfall(on_wf)

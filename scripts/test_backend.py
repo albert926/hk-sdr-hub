@@ -506,3 +506,184 @@ def test_tracker_service_routes_alerts_and_api(tmp_path) -> None:
     assert client.get("/api/tracker/timeline/adsb?since_hours=6").status_code == 200
     assert client.get("/api/tracker/alerts?kind=ais").status_code == 200
     assert client.delete(f"/api/tracker/rules/{created_id}").json()["deleted"] is True
+
+
+def test_aes256_gcm_nist_vector_and_key_derivation() -> None:
+    import pytest
+    from backend.aes_gcm import aes256_gcm_decrypt, aes256_gcm_encrypt, derive_esubghz_key
+
+    # NIST SP 800-38D Test Case 15 (256-bit key, 96-bit IV, 64-byte plaintext)
+    key = bytes.fromhex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308")
+    iv = bytes.fromhex("cafebabefacedbaddecaf888")
+    pt = bytes.fromhex(
+        "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+        "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b391aafd255"
+    )
+    exp_ct = bytes.fromhex(
+        "522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa"
+        "8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662898015ad"
+    )
+    exp_tag = bytes.fromhex("b094dac5d93471bdec1a502270e3cc6c")
+
+    ct, tag = aes256_gcm_encrypt(key, iv, pt, b"")
+    assert ct == exp_ct
+    assert tag == exp_tag
+    assert aes256_gcm_decrypt(key, iv, ct, tag, b"") == pt
+    assert aes256_gcm_decrypt(key, iv, ct, b"\x00" * 16, b"") is None
+
+    assert derive_esubghz_key("none", "anything") is None
+    assert len(derive_esubghz_key("password", "my-pass") or b"") == 32
+    assert derive_esubghz_key("hex", "aa" * 32) == b"\xaa" * 32
+    with pytest.raises(ValueError):
+        derive_esubghz_key("hex", "too-short")
+
+
+def test_flipper_chat_gfsk_demod_fec_aes_gcm_and_replay() -> None:
+    import hashlib
+    from backend.aes_gcm import aes256_gcm_encrypt
+    from backend.flipper_chat_service import (
+        FlipperChatDecoder,
+        FlipperGfskDemodulator,
+        build_flipper_chat_iq_args,
+        synthesize_flipper_chat_iq,
+    )
+
+    args = build_flipper_chat_iq_args(433_920_000, 44.5)
+    assert "-D" not in args
+    assert "direct" not in " ".join(args).lower()
+    assert str(433_920_000 - 64_000) in args
+
+    # Antenna coach adapts dynamically to Sub-GHz frequency
+    coach_433 = get_antenna_coach("chat", 433_920_000)
+    coach_915 = get_antenna_coach("chat", 915_000_000)
+    assert coach_433["id"] == "subghz"
+    assert 15.5 <= coach_433["leg_cm_target"] <= 17.5
+    assert 7.0 <= coach_915["leg_cm_target"] <= 8.5
+
+    # 1. Plaintext with +5.5 kHz CFO across 64 ms chunks
+    iq_plain = synthesize_flipper_chat_iq(
+        [b"FlipperA: Long range signal check\n"],
+        freq_offset_hz=5500.0,
+        snr_db=14.0,
+    )
+    demod = FlipperGfskDemodulator(433_920_000, long_range=True)
+    dec = FlipperChatDecoder()
+    for i in range(0, len(iq_plain), 32_768):
+        pkts, wf, _, _ = demod.process_uint8_iq(iq_plain[i : i + 32_768])
+        for p in pkts:
+            dec.ingest_packet(p)
+    dec.flush_burst(force=True)
+    snap = dec.snapshot()
+    assert len(snap["messages"]) == 1
+    assert snap["messages"][0]["sender"] == "FlipperA"
+    assert snap["messages"][0]["text"] == "Long range signal check"
+    assert snap["messages"][0]["status"] == "plaintext"
+
+    # 2. Multi-packet (>60B) esubghz_chat AES-256-GCM + 1-bit Chase FEC + retroactive unlock + replay detection
+    key = hashlib.sha256(b"harbor-key").digest()
+    run_id = bytes.fromhex("1122334455667788")
+    ctr = (7).to_bytes(4, "big")
+    iv = bytes.fromhex("00112233445566778899aabb")
+    ct, tag = aes256_gcm_encrypt(key, iv, b"Scout: Encrypted multi-chunk packet!\r\n", aad=run_id + ctr)
+    wire = run_id + ctr + iv + tag + ct
+    chunks = [wire[:60], wire[60:]]
+    iq_enc = synthesize_flipper_chat_iq(
+        chunks,
+        freq_offset_hz=-4200.0,
+        snr_db=15.0,
+        flip_bit_index=25,
+    )
+    demod2 = FlipperGfskDemodulator(433_920_000, long_range=True)
+    dec2 = FlipperChatDecoder()
+    for i in range(0, len(iq_enc), 32_768):
+        pkts, _, _, _ = demod2.process_uint8_iq(iq_enc[i : i + 32_768])
+        for p in pkts:
+            dec2.ingest_packet(p)
+    dec2.flush_burst(force=True)
+
+    # Stored locked before key is configured, and secret is never exposed
+    locked_snap = dec2.snapshot()
+    assert locked_snap["messages"][0]["status"] == "locked"
+    assert locked_snap["key_configured"] is False
+
+    # Applying key retroactively unlocks locked message
+    dec2.update_crypto("password", "harbor-key")
+    unlocked = dec2.snapshot()
+    assert unlocked["key_configured"] is True
+    assert unlocked["key_fingerprint"] == hashlib.sha256(key).hexdigest()[:8]
+    assert "harbor-key" not in str(unlocked)
+    assert unlocked["messages"][0]["status"] == "decrypted"
+    assert unlocked["messages"][0]["sender"] == "Scout"
+    assert unlocked["messages"][0]["text"] == "Encrypted multi-chunk packet!"
+    assert unlocked["messages"][0]["fec_recovered"] is True
+    assert unlocked["messages"][0]["packet_count"] == 2
+    assert unlocked["messages"][0]["replay_warning"] is False
+
+    # Replaying the exact same RunID + Counter flags replay_warning
+    dec2.ingest_packet({"payload": chunks[0], "rssi_db": -20.0, "snr_db": 12.0, "cfo_hz": 0.0, "frequency_hz": 433_920_000})
+    dec2.ingest_packet({"payload": chunks[1], "rssi_db": -20.0, "snr_db": 12.0, "cfo_hz": 0.0, "frequency_hz": 433_920_000})
+    dec2.flush_burst(force=True)
+    replayed = dec2.snapshot()
+    assert len(replayed["messages"]) == 2
+    assert replayed["messages"][1]["replay_warning"] is True
+    assert replayed["stats"]["replay_count"] == 1
+
+
+def test_flipper_chat_api_and_relay_endpoints() -> None:
+    from backend.relay_server import app as relay_app
+
+    local_client = TestClient(app)
+    snap = local_client.get("/api/chat/snapshot")
+    assert snap.status_code == 200
+    assert snap.json()["receive_only"] is True
+
+    cfg = local_client.post(
+        "/api/chat/config",
+        json={"long_range": True, "encryption_mode": "password", "secret": "test123"},
+    )
+    assert cfg.status_code == 200
+    assert cfg.json()["chat"]["key_configured"] is True
+    assert "test123" not in cfg.text
+
+    bad_hex = local_client.post(
+        "/api/chat/config",
+        json={"encryption_mode": "hex", "secret": "not-valid-hex"},
+    )
+    assert bad_hex.status_code == 400
+
+    cleared = local_client.post("/api/chat/clear")
+    assert cleared.status_code == 200
+    assert cleared.json()["chat"]["messages"] == []
+
+    # Reset back to plaintext
+    local_client.post("/api/chat/config", json={"encryption_mode": "none", "secret": ""})
+
+    relay_client = TestClient(relay_app)
+    with relay_client.websocket_connect("/ws/host?name=TestV4L") as host_ws:
+        sub_msg = host_ws.receive_json()
+        assert sub_msg["type"] == "subscribers"
+        assert "chat" in sub_msg["data"]
+        host_ws.send_json(
+            {
+                "type": "chat",
+                "data": {
+                    "running": True,
+                    "receive_only": True,
+                    "frequency_hz": 433920000,
+                    "long_range": True,
+                    "encryption_mode": "none",
+                    "key_configured": False,
+                    "key_fingerprint": None,
+                    "stats": {"packets_rx": 1},
+                    "messages": [{"id": 1, "sender": "Flipper", "text": "Hi"}],
+                    "packets": [],
+                },
+            }
+        )
+        relay_snap = relay_client.get("/api/chat/snapshot").json()
+        assert relay_snap["running"] is True
+        assert relay_snap["messages"][0]["text"] == "Hi"
+
+        with relay_client.websocket_connect("/ws/chat") as ws_chat:
+            first = ws_chat.receive_json()
+            assert first["messages"][0]["text"] == "Hi"

@@ -1,7 +1,7 @@
-export type AppMode = 'idle' | 'adsb' | 'ais' | 'radio' | 'gps';
+export type AppMode = 'idle' | 'adsb' | 'ais' | 'radio' | 'gps' | 'chat';
 
 export interface AntennaCoachProfile {
-  id: 'adsb' | 'marine' | 'airband' | 'fm' | 'hf' | 'gps';
+  id: 'adsb' | 'marine' | 'airband' | 'fm' | 'hf' | 'gps' | 'subghz';
   label: string;
   freq_range_mhz: string;
   leg_cm_min: number;
@@ -33,6 +33,7 @@ export interface HardwareStatus {
   squelch_db: number;
   active_preset_id: string | null;
   active_preset_name: string | null;
+  chat_freq_hz?: number;
   user_lat: number;
   user_lon: number;
   location_source: string;
@@ -335,4 +336,67 @@ export interface MapTimelineDetail {
   target_count: number;
   total_points: number;
   targets: TimelineTarget[];
+}
+
+export type FlipperEncryptionMode = 'none' | 'password' | 'hex';
+
+export interface FlipperChatMessage {
+  id: number;
+  ts: number;
+  sender: string;
+  text: string;
+  status: 'plaintext' | 'decrypted' | 'locked';
+  frequency_hz: number;
+  rssi_db: number;
+  snr_db: number;
+  cfo_hz: number;
+  packet_count: number;
+  fec_recovered: boolean;
+  replay_warning: boolean;
+  run_id: string | null;
+  counter: number | null;
+  raw_hex: string;
+  byte_len: number;
+}
+
+export interface FlipperRawPacket {
+  id: number;
+  ts: number;
+  frequency_hz: number;
+  length: number;
+  crc_ok: boolean;
+  fec_recovered: boolean;
+  rssi_db: number;
+  snr_db: number;
+  cfo_hz: number;
+  hex: string;
+  ascii: string;
+}
+
+export interface FlipperChatStats {
+  packets_rx: number;
+  crc_ok: number;
+  fec_recovered: number;
+  decrypted_count: number;
+  locked_count: number;
+  plaintext_count: number;
+  replay_count: number;
+  last_rssi_db: number | null;
+  last_snr_db: number | null;
+  last_cfo_hz: number | null;
+  noise_floor_db: number;
+  peak_db: number;
+}
+
+export interface FlipperChatSnapshot {
+  running: boolean;
+  receive_only: boolean;
+  frequency_hz: number;
+  long_range: boolean;
+  encryption_mode: FlipperEncryptionMode;
+  key_configured: boolean;
+  key_fingerprint: string | null;
+  stats: FlipperChatStats;
+  messages: FlipperChatMessage[];
+  packets: FlipperRawPacket[];
 }

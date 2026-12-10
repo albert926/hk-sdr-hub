@@ -100,12 +100,38 @@ class RelayHub:
             "l1_spectrum": [],
             "satellites": [],
         }
+        self.latest_chat: Dict[str, Any] = {
+            "running": False,
+            "receive_only": True,
+            "frequency_hz": 433920000,
+            "long_range": True,
+            "encryption_mode": "none",
+            "key_configured": False,
+            "key_fingerprint": None,
+            "stats": {
+                "packets_rx": 0,
+                "crc_ok": 0,
+                "fec_recovered": 0,
+                "decrypted_count": 0,
+                "locked_count": 0,
+                "plaintext_count": 0,
+                "replay_count": 0,
+                "last_rssi_db": None,
+                "last_snr_db": None,
+                "last_cfo_hz": None,
+                "noise_floor_db": -75.0,
+                "peak_db": -75.0,
+            },
+            "messages": [],
+            "packets": [],
+        }
 
         self.status_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.adsb_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.ais_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.waterfall_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.gps_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
+        self.chat_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.audio_queues: Set[asyncio.Queue[Tuple[str, Any]]] = set()
         self.tracker_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
 
@@ -137,6 +163,8 @@ class RelayHub:
                 coach_freq = 162000000
             elif mode == "gps":
                 coach_freq = 1575420000
+            elif mode == "chat":
+                coach_freq = snap.get("chat_freq_hz") or 433920000
             snap["antenna_coach"] = get_antenna_coach(mode, coach_freq)
         return snap
 
@@ -169,6 +197,7 @@ class RelayHub:
                             "ais": len(self.ais_queues),
                             "waterfall": len(self.waterfall_queues),
                             "gps": len(self.gps_queues),
+                            "chat": len(self.chat_queues),
                             "audio": len(self.audio_queues),
                         },
                     }
@@ -278,6 +307,11 @@ async def get_ais_snapshot() -> Dict[str, Any]:
 @app.get("/api/gps/snapshot")
 async def get_gps_snapshot() -> Dict[str, Any]:
     return hub.latest_gps
+
+
+@app.get("/api/chat/snapshot")
+async def get_chat_snapshot() -> Dict[str, Any]:
+    return hub.latest_chat
 
 
 @app.get("/api/enrich/aircraft/{icao_hex}")
@@ -539,6 +573,21 @@ async def relay_gps_locate(request: Request) -> JSONResponse:
     return await _relay_post("/api/gps/locate", request, timeout=35.0)
 
 
+@app.post("/api/mode/chat")
+async def relay_chat(request: Request) -> JSONResponse:
+    return await _relay_post("/api/mode/chat", request)
+
+
+@app.post("/api/chat/config")
+async def relay_chat_config(request: Request) -> JSONResponse:
+    return await _relay_post("/api/chat/config", request)
+
+
+@app.post("/api/chat/clear")
+async def relay_chat_clear(request: Request) -> JSONResponse:
+    return await _relay_post("/api/chat/clear", request)
+
+
 @app.post("/api/hardware/settings")
 async def relay_settings(request: Request) -> JSONResponse:
     return await _relay_post("/api/hardware/settings", request)
@@ -620,6 +669,9 @@ async def ws_host(websocket: WebSocket) -> None:
             elif msg_type == "gps" and isinstance(data, dict):
                 hub.latest_gps = data
                 hub._enqueue(hub.gps_queues, data)
+            elif msg_type == "chat" and isinstance(data, dict):
+                hub.latest_chat = data
+                hub._enqueue(hub.chat_queues, data)
             elif msg_type == "audio_meta" and isinstance(data, dict):
                 hub._enqueue(hub.audio_queues, ("text", json.dumps(data)))
             elif msg_type == "cmd_res":
@@ -634,9 +686,11 @@ async def ws_host(websocket: WebSocket) -> None:
             hub.latest_adsb = {**hub.latest_adsb, "running": False}
             hub.latest_ais = {**hub.latest_ais, "running": False}
             hub.latest_gps = {**hub.latest_gps, "running": False}
+            hub.latest_chat = {**hub.latest_chat, "running": False}
             hub._enqueue(hub.adsb_queues, hub.latest_adsb)
             hub._enqueue(hub.ais_queues, hub.latest_ais)
             hub._enqueue(hub.gps_queues, hub.latest_gps)
+            hub._enqueue(hub.chat_queues, hub.latest_chat)
             hub.fail_all_pending("Hoster disconnected.")
             hub.broadcast_status()
 
@@ -729,6 +783,24 @@ async def ws_gps(websocket: WebSocket) -> None:
         pass
     finally:
         hub.gps_queues.discard(q)
+        await hub.send_subscribers()
+
+
+@app.websocket("/ws/chat")
+async def ws_chat(websocket: WebSocket) -> None:
+    await websocket.accept()
+    q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=16)
+    hub.chat_queues.add(q)
+    try:
+        await websocket.send_text(json.dumps(hub.latest_chat))
+        await hub.send_subscribers()
+        while True:
+            snap = await q.get()
+            await websocket.send_text(json.dumps(snap))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.chat_queues.discard(q)
         await hub.send_subscribers()
 
 

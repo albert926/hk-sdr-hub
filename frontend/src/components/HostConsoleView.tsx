@@ -26,10 +26,18 @@ interface HostConsoleViewProps {
   onStopBrowserHost: () => void;
 }
 
-function formatFrequency(hz: number | null | undefined, mode: string): string {
+function formatFrequency(
+  hz: number | null | undefined,
+  mode: string,
+  chatFreqHz?: number
+): string {
   if (mode === 'adsb') return '1090.000 MHz (ADS-B)';
   if (mode === 'ais') return '161.975 / 162.025 MHz (AIS)';
   if (mode === 'gps') return '1575.420 MHz (GPS L1)';
+  if (mode === 'chat') {
+    const f = chatFreqHz || 433_920_000;
+    return `${(f / 1_000_000).toFixed(3)} MHz (Flipper Chat RX)`;
+  }
   if (!hz) return 'Standby';
   return `${(hz / 1_000_000).toFixed(3)} MHz`;
 }
@@ -151,7 +159,7 @@ export const HostConsoleView: React.FC<HostConsoleViewProps> = ({
               {status?.released_for_sdrpp ? 'Released (SDR++)' : status?.mode || 'idle'}
             </div>
             <div className="text-[12px] font-mono-num text-[#a1a1a6] truncate">
-              {formatFrequency(status?.active_freq_hz, status?.mode || 'idle')}
+              {formatFrequency(status?.active_freq_hz, status?.mode || 'idle', status?.chat_freq_hz)}
             </div>
           </div>
 
