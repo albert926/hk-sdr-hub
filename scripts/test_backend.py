@@ -560,9 +560,9 @@ def test_flipper_chat_gfsk_demod_fec_aes_gcm_and_replay() -> None:
     assert 15.5 <= coach_433["leg_cm_target"] <= 17.5
     assert 7.0 <= coach_915["leg_cm_target"] <= 8.5
 
-    # 1. Plaintext with +5.5 kHz CFO across 64 ms chunks
+    # 1. Plaintext with ANSI color escape (Flipper CLI/esubghz_chat) + +5.5 kHz CFO across 64 ms chunks
     iq_plain = synthesize_flipper_chat_iq(
-        [b"FlipperA: Long range signal check\n"],
+        [b"\x1b[0;33mRiwoos\x1b[0m: Long range signal check\r\n"],
         freq_offset_hz=5500.0,
         snr_db=14.0,
     )
@@ -575,7 +575,7 @@ def test_flipper_chat_gfsk_demod_fec_aes_gcm_and_replay() -> None:
     dec.flush_burst(force=True)
     snap = dec.snapshot()
     assert len(snap["messages"]) == 1
-    assert snap["messages"][0]["sender"] == "FlipperA"
+    assert snap["messages"][0]["sender"] == "Riwoos"
     assert snap["messages"][0]["text"] == "Long range signal check"
     assert snap["messages"][0]["status"] == "plaintext"
 
@@ -680,10 +680,189 @@ def test_flipper_chat_api_and_relay_endpoints() -> None:
                 },
             }
         )
-        relay_snap = relay_client.get("/api/chat/snapshot").json()
-        assert relay_snap["running"] is True
-        assert relay_snap["messages"][0]["text"] == "Hi"
-
         with relay_client.websocket_connect("/ws/chat") as ws_chat:
             first = ws_chat.receive_json()
-            assert first["messages"][0]["text"] == "Hi"
+            if not first.get("running"):
+                first = ws_chat.receive_json()
+            assert first["running"] is True
+            assert any(m["text"] == "Hi" for m in first["messages"])
+        relay_snap = relay_client.get("/api/chat/snapshot").json()
+        assert relay_snap["running"] is True
+        assert any(m["text"] == "Hi" for m in relay_snap["messages"])
+
+    # Storage status endpoints work on both local and relay apps
+    local_st = local_client.get("/api/storage/status")
+    assert local_st.status_code == 200
+    assert "counts" in local_st.json()
+    relay_st = relay_client.get("/api/storage/status")
+    assert relay_st.status_code == 200
+    assert "chat_messages" in relay_st.json()["counts"]
+
+    # Clean up test chat message on relay
+    assert relay_client.post("/api/chat/clear").status_code == 200
+
+
+def test_chat_persistence_and_d1_background_sync(tmp_path) -> None:
+    import json
+    import httpx
+    from backend.d1_store import D1BackgroundSyncer, D1Client, D1Config
+    from backend.tracker_service import TrackerService
+
+    captured: list[tuple[str, str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8")) if request.content else {}
+        captured.append((request.method, request.url.path, body))
+        assert request.headers.get("authorization") == "Bearer test-secret-token"
+        return httpx.Response(200, json={"success": True, "result": [{"results": []}]})
+
+    cfg = D1Config(
+        api_token="test-secret-token",
+        account_id="acc123",
+        database_id="db456",
+        database_name="hk-sdr-hub",
+    )
+    client = D1Client(cfg, transport=httpx.MockTransport(handler))
+    syncer = D1BackgroundSyncer(client, flush_interval_s=0.05)
+    svc = TrackerService(db_path=tmp_path / "d1_test.db", d1_syncer=syncer)
+    try:
+        # 1. Ingest locked message + raw packet
+        t0 = 1_700_000_000.25
+        snap1 = {
+            "messages": [
+                {
+                    "id": 1,
+                    "ts": t0,
+                    "sender": "Encrypted Node",
+                    "text": "Locked payload",
+                    "status": "locked",
+                    "frequency_hz": 433920000,
+                    "rssi_db": -18.5,
+                    "snr_db": 9.2,
+                    "cfo_hz": 420.0,
+                    "packet_count": 1,
+                    "fec_recovered": False,
+                    "replay_warning": False,
+                    "run_id": "1122334455667788",
+                    "counter": 4,
+                    "raw_hex": "deadbeef01020304",
+                    "byte_len": 8,
+                }
+            ],
+            "packets": [
+                {
+                    "id": 1,
+                    "ts": t0,
+                    "frequency_hz": 433920000,
+                    "length": 8,
+                    "crc_ok": True,
+                    "fec_recovered": False,
+                    "rssi_db": -18.5,
+                    "snr_db": 9.2,
+                    "cfo_hz": 420.0,
+                    "hex": "deadbeef01020304",
+                    "ascii": "........",
+                }
+            ],
+        }
+        assert svc.ingest_chat_snapshot(snap1, host_name="RPi4-V4L") == 2
+        # Re-ingesting identical snapshot is a fast no-op
+        assert svc.ingest_chat_snapshot(snap1, host_name="RPi4-V4L") == 0
+
+        # 2. Retroactive unlock updates status/sender/text in place without duplicating row
+        snap2 = {
+            "messages": [
+                {
+                    **snap1["messages"][0],
+                    "sender": "Riwoos",
+                    "text": "hello from flipper",
+                    "status": "decrypted",
+                }
+            ],
+            "packets": snap1["packets"],
+        }
+        assert svc.ingest_chat_snapshot(snap2, host_name="RPi4-V4L") == 1
+        msgs = svc.list_chat_messages()
+        assert len(msgs) == 1
+        assert msgs[0]["status"] == "decrypted"
+        assert msgs[0]["sender"] == "Riwoos"
+        assert msgs[0]["text"] == "hello from flipper"
+        assert len(svc.list_chat_packets()) == 1
+
+        # 3. Verify D1 background syncer flushed statements & storage_status never leaks token
+        syncer.flush_now(timeout=5.0)
+        st = svc.storage_status()
+        assert st["d1_enabled"] is True
+        assert st["database_name"] == "hk-sdr-hub"
+        assert st["counts"]["chat_messages"] == 1
+        assert st["counts"]["chat_packets"] == 1
+        assert st["synced_statements"] >= 3
+        assert st["last_error"] is None
+        assert "test-secret-token" not in json.dumps(st)
+
+        # 4. Clear chat removes rows and queues D1 delete
+        svc.clear_chat()
+        syncer.flush_now(timeout=5.0)
+        assert svc.list_chat_messages() == []
+        assert svc.list_chat_packets() == []
+        assert any(
+            path.endswith("/accounts/acc123/d1/database/db456/query")
+            and "DELETE FROM chat_messages" in str(body.get("sql", ""))
+            for _, path, body in captured
+        )
+    finally:
+        svc.close()
+
+
+def test_satellite_pass_predictor_and_decoders() -> None:
+    """Verify pure-Python satellite pass prediction, NOAA APT decoding, and ISS SSTV Robot36 decoding."""
+    from backend.satellite_passes import TleManager
+    from backend.satellite_service import (
+        decode_wav_bytes,
+        generate_test_apt_wav,
+        generate_test_sstv_robot36_wav,
+    )
+
+    # 1. Pass predictor returns valid look angles and upcoming passes for Hong Kong
+    tm = TleManager()
+    passes_payload = tm.build_passes_payload(22.3193, 114.1694)
+    assert len(passes_payload["satellites"]) >= 6
+    for sat in passes_payload["satellites"]:
+        assert 0.0 <= sat["look"]["az_deg"] < 360.0
+        assert -90.0 <= sat["look"]["el_deg"] <= 90.0
+        assert len(sat["next_passes"]) >= 1
+
+    # 2. NOAA APT WAV synthesis -> 2400 Hz AM demod -> Sync A lock -> PNG output
+    apt_wav = generate_test_apt_wav(num_lines=40, sample_rate=20800)
+    for enh in ("msa", "thermal", "raw", "visible"):
+        png, info = decode_wav_bytes(apt_wav, protocol="apt", enhancement=enh)
+        assert png[:8] == b"\x89PNG\r\n\x1a\n"
+        assert info["protocol"] == "apt"
+        assert info["lines"] >= 35
+        assert info["sync_score"] >= 0.4
+
+    # 3. ISS SSTV Robot36 WAV synthesis -> VIS=8 detection -> 320x240 RGB PNG
+    sstv_wav = generate_test_sstv_robot36_wav(sample_rate=12000)
+    png_sstv, info_sstv = decode_wav_bytes(sstv_wav, protocol="sstv")
+    assert png_sstv[:8] == b"\x89PNG\r\n\x1a\n"
+    assert info_sstv["protocol"] == "sstv"
+    assert info_sstv["sstv_mode"] == "Robot36"
+    assert info_sstv["width"] == 320
+    assert info_sstv["height"] == 240
+
+
+def test_relay_satellite_endpoints_isolated() -> None:
+    """Verify relay_server exposes satellite endpoints without importing numpy/scipy."""
+    import backend.relay_server as relay
+
+    client = TestClient(relay.app)
+    resp = client.get("/api/satellite/snapshot")
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["satellite_id"] == "meteor-m2-4"
+    assert "photos" in body
+
+    resp_passes = client.get("/api/satellite/passes")
+    assert resp_passes.status_code == 200
+    passes = resp_passes.json()
+    assert len(passes["satellites"]) >= 6

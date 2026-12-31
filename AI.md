@@ -40,7 +40,9 @@ HK SDR Hub is a full-stack Software-Defined Radio dashboard targeting the **RTL-
 | `backend/gps_service.py` | GPS L1 (`1575.42 MHz`) PRN 1–32 parallel FFT Gold-code acquisition |
 | `backend/flipper_chat_service.py` | Long-range GFSK `9.993 kbaud` CC1101 demodulator, FEC, burst reassembly, `esubghz_chat` decryption |
 | `backend/aes_gcm.py` | Pure-Python standard-library AES-256-GCM + `derive_esubghz_key()` |
-| `backend/tracker_service.py` | SQLite (`data/tracks.db`) watch rules, track points, timeline, webhooks |
+| `backend/tracker_service.py` | SQLite (`data/tracks.db`) + Cloudflare D1 store for tracks, watch rules, alerts, and Flipper chat history |
+| `backend/d1_store.py` | Zero-extra-dep (`httpx`) Cloudflare D1 REST API v4 client & non-blocking background syncer |
+| `scripts/migrate_to_d1.py` | Provision Cloudflare D1 database (`hk-sdr-hub`), apply 6-table schema, and migrate SQLite rows |
 | `backend/enrichment.py` | Aircraft/vessel metadata & photo lookup + IP geolocation |
 | `frontend/src/App.tsx` | Top-level role/mode state, WebSocket wiring, keyboard shortcuts (`1`–`5`) |
 | `frontend/src/api.ts` | Typed REST client + `wsUrl()` helper |
@@ -111,7 +113,7 @@ Both `backend/flipper_chat_service.py` (Python) and `frontend/src/webusb/dsp.ts`
 - **Modes:** `POST /api/mode/adsb`, `POST /api/mode/ais`, `POST /api/mode/radio`, `POST /api/radio/scan-fm`, `POST /api/mode/gps`, `POST /api/gps/locate`, `POST /api/mode/chat`
 - **Flipper Chat:** `GET /api/chat/snapshot`, `POST /api/chat/config`, `POST /api/chat/clear`
 - **Snapshots & Enrichment:** `GET /api/adsb/snapshot`, `GET /api/ais/snapshot`, `GET /api/gps/snapshot`, `GET /api/enrich/aircraft/{icao_hex}`, `GET /api/enrich/vessel/{mmsi}`
-- **Tracker & Alerts:** `/api/tracker/rules`, `/api/tracker/alerts`, `/api/tracker/tracks`, `/api/tracker/timeline/{kind}`
+- **Tracker, Storage & Alerts:** `/api/tracker/rules`, `/api/tracker/alerts`, `/api/tracker/tracks`, `/api/tracker/timeline/{kind}`, `GET /api/storage/status`
 - **WebSockets:** `/ws/status`, `/ws/adsb`, `/ws/ais`, `/ws/waterfall`, `/ws/gps`, `/ws/chat`, `/ws/audio`, `/ws/tracker`, and (Relay Hub only) `/ws/host`.
 
 ---

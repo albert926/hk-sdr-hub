@@ -119,6 +119,21 @@
       "gain_default_db": 44.5,
       "leg_ratio": 0.16,
       "note": "Match quarter-wave dipole length to frequency (~16.4 cm/leg at 433.92 MHz, ~8.0 cm at 868/915 MHz), orient vertically near an elevated window or outdoors, and use 42-49 dB gain for maximum long-range Flipper Zero reception."
+    },
+    "satellite": {
+      "id": "satellite",
+      "label": "Weather Satellites & ISS (137-146 MHz)",
+      "freq_range_mhz": "137.1-145.8 MHz",
+      "leg_cm_min": 49.0,
+      "leg_cm_max": 54.0,
+      "leg_cm_target": 53.4,
+      "leg_in": "~21 in",
+      "orientation": "Horizontal V-Dipole (120 deg)",
+      "gain_min_db": 28,
+      "gain_max_db": 42,
+      "gain_default_db": 34,
+      "leg_ratio": 0.53,
+      "note": "Set dipole legs to 53.4 cm (137 MHz METEOR/NOAA) or 49.0 cm (145.8 MHz ISS SSTV) in a horizontal 120-degree V pointing North/South with clear overhead sky."
     }
   },
   "fm_networks": [

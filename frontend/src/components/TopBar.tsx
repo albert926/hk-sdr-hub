@@ -4,6 +4,7 @@ import {
   Layers,
   Leaf,
   MessageSquare,
+  Orbit,
   Palette,
   Pause,
   Plane,
@@ -25,7 +26,7 @@ import { UserRole } from './RoleStarterModal';
 
 interface TopBarProps {
   status: HardwareStatus | null;
-  viewMode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat';
+  viewMode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
   busyMode: AppMode | null;
   userRole: UserRole | null;
   theme: ThemeId;
@@ -34,7 +35,7 @@ interface TopBarProps {
   gainDraft: number;
   onGainDraftChange: (v: number) => void;
   onGainCommit: (v: number) => void;
-  onSelectMode: (mode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat') => void;
+  onSelectMode: (mode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite') => void;
   onReleaseDongle: () => void;
   onResume: () => void;
   onToggleBiasT: (enable: boolean) => Promise<void>;
@@ -123,7 +124,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     : '2.4 MS/s';
 
   const modeButtons: {
-    id: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat';
+    id: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
     label: string;
     Icon: React.FC<{ className?: string }>;
   }[] = [
@@ -132,6 +133,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     { id: 'radio', label: 'Radio', Icon: Radio },
     { id: 'gps', label: 'GPS', Icon: Satellite },
     { id: 'chat', label: 'Flipper Chat', Icon: MessageSquare },
+    { id: 'satellite', label: 'Satellites', Icon: Orbit },
   ];
 
   const isRunning = activeMode !== 'idle';

@@ -1,4 +1,4 @@
-"""Persistent SQLite route recorder, watchlist alert engine, and playback store."""
+"""Persistent SQLite + Cloudflare D1 store for route history, watchlists, alerts, and Flipper chat."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from urllib.parse import quote
 import httpx
 
 from backend.config import TRACKS_DB_PATH
+from backend.d1_store import D1BackgroundSyncer, D1Client, D1Config, D1_SCHEMA_STATEMENTS
 from backend.enrichment import enrich_aircraft, enrich_vessel
 
 HKT_TZ = timezone(timedelta(hours=8))
@@ -72,9 +73,14 @@ def _classify_ais_motion(speed_kt: Optional[float], status_text: Optional[str], 
 
 
 class TrackerService:
-    """Thread-safe SQLite store for background track history, watch rules, and alert events."""
+    """Thread-safe SQLite + Cloudflare D1 store for tracks, watch rules, alerts, and Flipper chat."""
 
-    def __init__(self, db_path: Optional[Path] = None) -> None:
+    def __init__(
+        self,
+        db_path: Optional[Path] = None,
+        d1_syncer: Optional[D1BackgroundSyncer] = None,
+        enable_d1: Optional[bool] = None,
+    ) -> None:
         self.db_path = Path(db_path or TRACKS_DB_PATH)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -84,91 +90,163 @@ class TrackerService:
         self._conn.execute("PRAGMA synchronous=NORMAL;")
         self._init_schema()
 
-        # In-memory state for fast throttling & edge-triggered rule evaluation
+        # Optional Cloudflare D1 mirror (auto-enabled on default production DB when env vars are set)
+        self._d1: Optional[D1BackgroundSyncer] = d1_syncer
+        self._d1_hydrate_error: Optional[str] = None
+        if self._d1 is None:
+            should_try_d1 = (enable_d1 is True) or (enable_d1 is None and db_path is None)
+            if should_try_d1:
+                cfg = D1Config.from_env()
+                if cfg is not None:
+                    self._d1 = D1BackgroundSyncer(D1Client(cfg))
+
+        # In-memory state for fast throttling, dedup & edge-triggered rule evaluation
         self._last_point: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._prev_state: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._rule_cooldown: Dict[Tuple[str, str, str], float] = {}
         self._last_prune_ts: float = 0.0
+        self._seen_chat_msgs: Dict[str, str] = {}
+        self._seen_chat_pkts: Set[str] = set()
+
+        if self._d1 is not None:
+            self._hydrate_from_d1()
+        self._seed_chat_dedup_cache()
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS targets (
-                    kind TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    name TEXT NOT NULL DEFAULT '',
-                    sublabel TEXT NOT NULL DEFAULT '',
-                    first_seen REAL NOT NULL,
-                    last_seen REAL NOT NULL,
-                    point_count INTEGER NOT NULL DEFAULT 0,
-                    last_lat REAL,
-                    last_lon REAL,
-                    last_speed_kt REAL,
-                    last_alt_ft REAL,
-                    last_heading REAL,
-                    last_status TEXT,
-                    PRIMARY KEY (kind, target_id)
-                );
-
-                CREATE TABLE IF NOT EXISTS track_points (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    kind TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    ts REAL NOT NULL,
-                    lat REAL NOT NULL,
-                    lon REAL NOT NULL,
-                    alt_ft REAL,
-                    speed_kt REAL,
-                    heading_deg REAL,
-                    vrate_fpm REAL,
-                    status_text TEXT,
-                    squawk TEXT
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_track_points_lookup
-                    ON track_points(kind, target_id, ts);
-
-                CREATE TABLE IF NOT EXISTS watch_rules (
-                    id TEXT PRIMARY KEY,
-                    kind TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    label TEXT NOT NULL DEFAULT '',
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    alert_on_move INTEGER NOT NULL DEFAULT 0,
-                    alert_on_stop INTEGER NOT NULL DEFAULT 0,
-                    alert_on_appear INTEGER NOT NULL DEFAULT 0,
-                    move_speed_kt REAL NOT NULL DEFAULT 0.5,
-                    min_alt_ft REAL,
-                    max_alt_ft REAL,
-                    min_speed_kt REAL,
-                    max_speed_kt REAL,
-                    max_dist_nm REAL,
-                    webhook_url TEXT NOT NULL DEFAULT '',
-                    created_at REAL NOT NULL
-                );
-
-                CREATE TABLE IF NOT EXISTS alert_events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    rule_id TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    target_id TEXT NOT NULL,
-                    target_name TEXT NOT NULL,
-                    event_type TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    ts REAL NOT NULL,
-                    lat REAL,
-                    lon REAL,
-                    acknowledged INTEGER NOT NULL DEFAULT 0
-                );
-
-                CREATE INDEX IF NOT EXISTS idx_alert_events_ts
-                    ON alert_events(ts DESC);
-                """
-            )
+            for stmt in D1_SCHEMA_STATEMENTS:
+                self._conn.execute(stmt)
             self._conn.commit()
 
+    def _d1_enqueue(self, sql: str, params: Tuple[Any, ...] = (), urgent: bool = False) -> None:
+        if self._d1 is not None:
+            self._d1.enqueue(sql, params, urgent=urgent)
+
+    def _seed_chat_dedup_cache(self) -> None:
+        with self._lock:
+            for r in self._conn.execute("SELECT msg_key, status FROM chat_messages").fetchall():
+                self._seen_chat_msgs[str(r["msg_key"])] = str(r["status"])
+            for r in self._conn.execute("SELECT pkt_key FROM chat_packets").fetchall():
+                self._seen_chat_pkts.add(str(r["pkt_key"]))
+
+    def _hydrate_from_d1(self) -> None:
+        if self._d1 is None:
+            return
+        try:
+            client = self._d1.client
+            client.ensure_schema()
+
+            rules = client.query("SELECT * FROM watch_rules")
+            targets = client.query("SELECT * FROM targets")
+            alerts = client.query("SELECT * FROM alert_events ORDER BY ts DESC, id DESC LIMIT 500")
+            cutoff_pts = time.time() - 48 * 3600.0
+            track_pts = client.query(
+                "SELECT * FROM track_points WHERE ts >= ? ORDER BY ts DESC, id DESC LIMIT 10000",
+                [cutoff_pts],
+            )
+            chat_msgs = client.query("SELECT * FROM chat_messages ORDER BY ts DESC, id DESC LIMIT 200")
+            chat_pkts = client.query("SELECT * FROM chat_packets ORDER BY ts DESC, id DESC LIMIT 200")
+
+            with self._lock:
+                for r in rules:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO watch_rules
+                            (id, kind, target_id, label, enabled, alert_on_move, alert_on_stop,
+                             alert_on_appear, move_speed_kt, min_alt_ft, max_alt_ft,
+                             min_speed_kt, max_speed_kt, max_dist_nm, webhook_url, created_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            r.get("id"), r.get("kind"), r.get("target_id"), r.get("label", ""),
+                            r.get("enabled", 1), r.get("alert_on_move", 0), r.get("alert_on_stop", 0),
+                            r.get("alert_on_appear", 0), r.get("move_speed_kt", 0.5),
+                            r.get("min_alt_ft"), r.get("max_alt_ft"),
+                            r.get("min_speed_kt"), r.get("max_speed_kt"),
+                            r.get("max_dist_nm"), r.get("webhook_url", ""), r.get("created_at", 0.0),
+                        ),
+                    )
+                for t in targets:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO targets
+                            (kind, target_id, name, sublabel, first_seen, last_seen, point_count,
+                             last_lat, last_lon, last_speed_kt, last_alt_ft, last_heading, last_status)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            t.get("kind"), t.get("target_id"), t.get("name", ""), t.get("sublabel", ""),
+                            t.get("first_seen", 0.0), t.get("last_seen", 0.0), t.get("point_count", 0),
+                            t.get("last_lat"), t.get("last_lon"), t.get("last_speed_kt"),
+                            t.get("last_alt_ft"), t.get("last_heading"), t.get("last_status"),
+                        ),
+                    )
+                for a in alerts:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO alert_events
+                            (id, rule_id, kind, target_id, target_name, event_type, message, ts, lat, lon, acknowledged)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            a.get("id"), a.get("rule_id"), a.get("kind"), a.get("target_id"),
+                            a.get("target_name"), a.get("event_type"), a.get("message"),
+                            a.get("ts"), a.get("lat"), a.get("lon"), a.get("acknowledged", 0),
+                        ),
+                    )
+                for p in track_pts:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO track_points
+                            (id, kind, target_id, ts, lat, lon, alt_ft, speed_kt, heading_deg, vrate_fpm, status_text, squawk)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            p.get("id"), p.get("kind"), p.get("target_id"), p.get("ts"),
+                            p.get("lat"), p.get("lon"), p.get("alt_ft"), p.get("speed_kt"),
+                            p.get("heading_deg"), p.get("vrate_fpm"), p.get("status_text"), p.get("squawk"),
+                        ),
+                    )
+                for m in chat_msgs:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO chat_messages
+                            (msg_key, ts, sender, text, status, frequency_hz, rssi_db, snr_db, cfo_hz,
+                             packet_count, fec_recovered, replay_warning, run_id, counter, raw_hex, byte_len, host_name)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            m.get("msg_key"), m.get("ts"), m.get("sender", ""), m.get("text", ""),
+                            m.get("status", "plaintext"), m.get("frequency_hz", 433920000),
+                            m.get("rssi_db"), m.get("snr_db"), m.get("cfo_hz"),
+                            m.get("packet_count", 1), m.get("fec_recovered", 0),
+                            m.get("replay_warning", 0), m.get("run_id"), m.get("counter"),
+                            m.get("raw_hex", ""), m.get("byte_len", 0), m.get("host_name", ""),
+                        ),
+                    )
+                for pk in chat_pkts:
+                    self._conn.execute(
+                        """
+                        INSERT OR REPLACE INTO chat_packets
+                            (pkt_key, ts, frequency_hz, length, crc_ok, fec_recovered,
+                             rssi_db, snr_db, cfo_hz, hex, ascii, host_name)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            pk.get("pkt_key"), pk.get("ts"), pk.get("frequency_hz", 433920000),
+                            pk.get("length", 0), pk.get("crc_ok", 1), pk.get("fec_recovered", 0),
+                            pk.get("rssi_db"), pk.get("snr_db"), pk.get("cfo_hz"),
+                            pk.get("hex", ""), pk.get("ascii", ""), pk.get("host_name", ""),
+                        ),
+                    )
+                self._conn.commit()
+            self._d1_hydrate_error = None
+        except Exception as exc:
+            self._d1_hydrate_error = str(exc)
+
     def close(self) -> None:
+        if self._d1 is not None:
+            self._d1.stop()
         with self._lock:
             self._conn.close()
 
@@ -243,6 +321,7 @@ class TrackerService:
         if watched_set:
             # Prune old general points excluding watched targets, and prune >30d for all
             self._conn.execute("DELETE FROM track_points WHERE ts < ?", (cutoff_watched,))
+            self._d1_enqueue("DELETE FROM track_points WHERE ts < ?", (cutoff_watched,), urgent=False)
             targets = self._conn.execute("SELECT DISTINCT kind, target_id FROM track_points WHERE ts < ?", (cutoff_general,)).fetchall()
             for t in targets:
                 if (t["kind"], str(t["target_id"]).upper()) not in watched_set:
@@ -250,10 +329,17 @@ class TrackerService:
                         "DELETE FROM track_points WHERE kind = ? AND target_id = ? AND ts < ?",
                         (t["kind"], t["target_id"], cutoff_general),
                     )
+                    self._d1_enqueue(
+                        "DELETE FROM track_points WHERE kind = ? AND target_id = ? AND ts < ?",
+                        (t["kind"], t["target_id"], cutoff_general),
+                        urgent=False,
+                    )
         else:
             self._conn.execute("DELETE FROM track_points WHERE ts < ?", (cutoff_general,))
+            self._d1_enqueue("DELETE FROM track_points WHERE ts < ?", (cutoff_general,), urgent=False)
 
         self._conn.execute("DELETE FROM alert_events WHERE ts < ?", (cutoff_watched,))
+        self._d1_enqueue("DELETE FROM alert_events WHERE ts < ?", (cutoff_watched,), urgent=False)
 
     def ingest_adsb(self, snapshot: Dict[str, Any]) -> List[Dict[str, Any]]:
         """Persist ADS-B aircraft positions and evaluate ADS-B watch rules."""
@@ -386,28 +472,28 @@ class TrackerService:
                         item["status_text"],
                         is_watched,
                     ):
-                        self._conn.execute(
-                            """
+                        pt_sql = """
                             INSERT INTO track_points
                                 (kind, target_id, ts, lat, lon, alt_ft, speed_kt, heading_deg, vrate_fpm, status_text, squawk)
                             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            """,
-                            (
-                                kind,
-                                tid,
-                                ts,
-                                lat,
-                                lon,
-                                item["alt_ft"],
-                                item["speed_kt"],
-                                item["heading_deg"],
-                                item["vrate_fpm"],
-                                item["status_text"],
-                                item["squawk"],
-                            ),
-                        )
-                        self._conn.execute(
                             """
+                        pt_params = (
+                            kind,
+                            tid,
+                            ts,
+                            lat,
+                            lon,
+                            item["alt_ft"],
+                            item["speed_kt"],
+                            item["heading_deg"],
+                            item["vrate_fpm"],
+                            item["status_text"],
+                            item["squawk"],
+                        )
+                        self._conn.execute(pt_sql, pt_params)
+                        self._d1_enqueue(pt_sql, pt_params, urgent=False)
+
+                        tgt_sql = """
                             INSERT INTO targets
                                 (kind, target_id, name, sublabel, first_seen, last_seen, point_count,
                                  last_lat, last_lon, last_speed_kt, last_alt_ft, last_heading, last_status)
@@ -423,22 +509,23 @@ class TrackerService:
                                 last_alt_ft = COALESCE(excluded.last_alt_ft, targets.last_alt_ft),
                                 last_heading = COALESCE(excluded.last_heading, targets.last_heading),
                                 last_status = COALESCE(excluded.last_status, targets.last_status)
-                            """,
-                            (
-                                kind,
-                                tid,
-                                name,
-                                item["sublabel"],
-                                ts,
-                                ts,
-                                lat,
-                                lon,
-                                item["speed_kt"],
-                                item["alt_ft"],
-                                item["heading_deg"],
-                                item["status_text"],
-                            ),
+                            """
+                        tgt_params = (
+                            kind,
+                            tid,
+                            name,
+                            item["sublabel"],
+                            ts,
+                            ts,
+                            lat,
+                            lon,
+                            item["speed_kt"],
+                            item["alt_ft"],
+                            item["heading_deg"],
+                            item["status_text"],
                         )
+                        self._conn.execute(tgt_sql, tgt_params)
+                        self._d1_enqueue(tgt_sql, tgt_params, urgent=False)
                         self._last_point[key] = {
                             "ts": ts,
                             "lat": lat,
@@ -657,14 +744,14 @@ class TrackerService:
         lon: Optional[float],
         item: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        cur = self._conn.execute(
-            """
+        alert_sql = """
             INSERT INTO alert_events
                 (rule_id, kind, target_id, target_name, event_type, message, ts, lat, lon, acknowledged)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)
-            """,
-            (rule["id"], rule["kind"], target_id, target_name, event_type, message, ts, lat, lon),
-        )
+            """
+        alert_params = (rule["id"], rule["kind"], target_id, target_name, event_type, message, ts, lat, lon)
+        cur = self._conn.execute(alert_sql, alert_params)
+        self._d1_enqueue(alert_sql, alert_params, urgent=True)
         telemetry: Dict[str, Any] = {}
         if item:
             for k in (
@@ -1036,8 +1123,7 @@ class TrackerService:
         created_at = _to_float(payload.get("created_at")) or time.time()
 
         with self._lock:
-            self._conn.execute(
-                """
+            rule_sql = """
                 INSERT INTO watch_rules
                     (id, kind, target_id, label, enabled, alert_on_move, alert_on_stop,
                      alert_on_appear, move_speed_kt, min_alt_ft, max_alt_ft,
@@ -1058,27 +1144,28 @@ class TrackerService:
                     max_speed_kt = excluded.max_speed_kt,
                     max_dist_nm = excluded.max_dist_nm,
                     webhook_url = excluded.webhook_url
-                """,
-                (
-                    rule_id,
-                    kind,
-                    target_id,
-                    label,
-                    enabled,
-                    alert_on_move,
-                    alert_on_stop,
-                    alert_on_appear,
-                    move_speed_kt,
-                    min_alt_ft,
-                    max_alt_ft,
-                    min_speed_kt,
-                    max_speed_kt,
-                    max_dist_nm,
-                    webhook_url,
-                    created_at,
-                ),
+                """
+            rule_params = (
+                rule_id,
+                kind,
+                target_id,
+                label,
+                enabled,
+                alert_on_move,
+                alert_on_stop,
+                alert_on_appear,
+                move_speed_kt,
+                min_alt_ft,
+                max_alt_ft,
+                min_speed_kt,
+                max_speed_kt,
+                max_dist_nm,
+                webhook_url,
+                created_at,
             )
+            self._conn.execute(rule_sql, rule_params)
             self._conn.commit()
+            self._d1_enqueue(rule_sql, rule_params, urgent=True)
             row = self._conn.execute("SELECT * FROM watch_rules WHERE id = ?", (rule_id,)).fetchone()
             return self._row_to_rule(row)
 
@@ -1086,6 +1173,8 @@ class TrackerService:
         with self._lock:
             cur = self._conn.execute("DELETE FROM watch_rules WHERE id = ?", (rule_id,))
             self._conn.commit()
+            if cur.rowcount > 0:
+                self._d1_enqueue("DELETE FROM watch_rules WHERE id = ?", (rule_id,), urgent=True)
             return cur.rowcount > 0
 
     # --- Alerts ---
@@ -1126,8 +1215,10 @@ class TrackerService:
             if kind:
                 k = _normalize_kind(kind)
                 self._conn.execute("UPDATE alert_events SET acknowledged = 1 WHERE kind = ?", (k,))
+                self._d1_enqueue("UPDATE alert_events SET acknowledged = 1 WHERE kind = ?", (k,), urgent=True)
             else:
                 self._conn.execute("UPDATE alert_events SET acknowledged = 1")
+                self._d1_enqueue("UPDATE alert_events SET acknowledged = 1", (), urgent=True)
             self._conn.commit()
 
     def clear_alerts(self, kind: Optional[str] = None) -> None:
@@ -1135,8 +1226,10 @@ class TrackerService:
             if kind:
                 k = _normalize_kind(kind)
                 self._conn.execute("DELETE FROM alert_events WHERE kind = ?", (k,))
+                self._d1_enqueue("DELETE FROM alert_events WHERE kind = ?", (k,), urgent=True)
             else:
                 self._conn.execute("DELETE FROM alert_events")
+                self._d1_enqueue("DELETE FROM alert_events", (), urgent=True)
             self._conn.commit()
 
     # --- Recorded Tracks & Playback ---
@@ -1373,4 +1466,208 @@ class TrackerService:
                 (k, tid),
             )
             self._conn.commit()
+            if (cur1.rowcount + cur2.rowcount) > 0:
+                self._d1_enqueue(
+                    "DELETE FROM track_points WHERE kind = ? AND UPPER(target_id) = UPPER(?)",
+                    (k, tid),
+                    urgent=True,
+                )
+                self._d1_enqueue(
+                    "DELETE FROM targets WHERE kind = ? AND UPPER(target_id) = UPPER(?)",
+                    (k, tid),
+                    urgent=True,
+                )
             return (cur1.rowcount + cur2.rowcount) > 0
+
+    # --- Flipper Sub-GHz Chat Persistence ---
+
+    def ingest_chat_snapshot(self, snapshot: Dict[str, Any], host_name: str = "") -> int:
+        """Persist new or newly-unlocked Flipper chat messages and raw packets to SQLite & D1."""
+        messages = snapshot.get("messages") or []
+        packets = snapshot.get("packets") or []
+        if not messages and not packets:
+            return 0
+
+        changes = 0
+        host_str = str(host_name or "").strip()
+
+        msg_sql = """
+            INSERT INTO chat_messages
+                (msg_key, ts, sender, text, status, frequency_hz, rssi_db, snr_db, cfo_hz,
+                 packet_count, fec_recovered, replay_warning, run_id, counter, raw_hex, byte_len, host_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(msg_key) DO UPDATE SET
+                sender = excluded.sender,
+                text = excluded.text,
+                status = excluded.status,
+                replay_warning = excluded.replay_warning,
+                run_id = COALESCE(excluded.run_id, chat_messages.run_id),
+                counter = COALESCE(excluded.counter, chat_messages.counter),
+                host_name = CASE WHEN excluded.host_name != '' THEN excluded.host_name ELSE chat_messages.host_name END
+        """
+        pkt_sql = """
+            INSERT OR IGNORE INTO chat_packets
+                (pkt_key, ts, frequency_hz, length, crc_ok, fec_recovered,
+                 rssi_db, snr_db, cfo_hz, hex, ascii, host_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+
+        with self._lock:
+            for m in messages:
+                if not isinstance(m, dict):
+                    continue
+                ts = _to_float(m.get("ts")) or time.time()
+                raw_hex = str(m.get("raw_hex") or "").strip()
+                sender = str(m.get("sender") or "Flipper Peer")
+                text = str(m.get("text") or "")
+                status = str(m.get("status") or "plaintext")
+                if raw_hex:
+                    msg_key = f"{round(ts, 2)}:{raw_hex[:64]}"
+                else:
+                    msg_key = f"{round(ts, 2)}:{sender[:24]}:{text[:48]}"
+
+                if self._seen_chat_msgs.get(msg_key) == status:
+                    continue
+
+                params = (
+                    msg_key,
+                    ts,
+                    sender,
+                    text,
+                    status,
+                    _to_int(m.get("frequency_hz")) or 433920000,
+                    _to_float(m.get("rssi_db")),
+                    _to_float(m.get("snr_db")),
+                    _to_float(m.get("cfo_hz")),
+                    _to_int(m.get("packet_count")) or 1,
+                    1 if m.get("fec_recovered") else 0,
+                    1 if m.get("replay_warning") else 0,
+                    str(m["run_id"]) if m.get("run_id") else None,
+                    _to_int(m.get("counter")),
+                    raw_hex,
+                    _to_int(m.get("byte_len")) or 0,
+                    host_str,
+                )
+                self._conn.execute(msg_sql, params)
+                self._d1_enqueue(msg_sql, params, urgent=True)
+                self._seen_chat_msgs[msg_key] = status
+                changes += 1
+
+            for p in packets:
+                if not isinstance(p, dict):
+                    continue
+                ts = _to_float(p.get("ts")) or time.time()
+                hex_str = str(p.get("hex") or "").strip()
+                if not hex_str:
+                    continue
+                pkt_key = f"{round(ts, 2)}:{hex_str[:64]}"
+                if pkt_key in self._seen_chat_pkts:
+                    continue
+
+                params = (
+                    pkt_key,
+                    ts,
+                    _to_int(p.get("frequency_hz")) or 433920000,
+                    _to_int(p.get("length")) or (len(hex_str) // 2),
+                    1 if p.get("crc_ok", True) else 0,
+                    1 if p.get("fec_recovered") else 0,
+                    _to_float(p.get("rssi_db")),
+                    _to_float(p.get("snr_db")),
+                    _to_float(p.get("cfo_hz")),
+                    hex_str,
+                    str(p.get("ascii") or ""),
+                    host_str,
+                )
+                self._conn.execute(pkt_sql, params)
+                self._d1_enqueue(pkt_sql, params, urgent=True)
+                self._seen_chat_pkts.add(pkt_key)
+                changes += 1
+
+            if changes:
+                self._conn.commit()
+        return changes
+
+    def list_chat_messages(self, limit: int = 200) -> List[Dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM chat_messages ORDER BY ts DESC, id DESC LIMIT ?
+                ) ORDER BY ts ASC, id ASC
+                """,
+                (lim,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "ts": r["ts"],
+                    "sender": r["sender"],
+                    "text": r["text"],
+                    "status": r["status"],
+                    "frequency_hz": int(r["frequency_hz"]),
+                    "rssi_db": r["rssi_db"],
+                    "snr_db": r["snr_db"],
+                    "cfo_hz": r["cfo_hz"],
+                    "packet_count": int(r["packet_count"]),
+                    "fec_recovered": bool(r["fec_recovered"]),
+                    "replay_warning": bool(r["replay_warning"]),
+                    "run_id": r["run_id"],
+                    "counter": r["counter"],
+                    "raw_hex": r["raw_hex"],
+                    "byte_len": int(r["byte_len"]),
+                }
+                for r in rows
+            ]
+
+    def list_chat_packets(self, limit: int = 200) -> List[Dict[str, Any]]:
+        lim = max(1, min(500, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM chat_packets ORDER BY ts DESC, id DESC LIMIT ?",
+                (lim,),
+            ).fetchall()
+            return [
+                {
+                    "id": int(r["id"]),
+                    "ts": r["ts"],
+                    "frequency_hz": int(r["frequency_hz"]),
+                    "length": int(r["length"]),
+                    "crc_ok": bool(r["crc_ok"]),
+                    "fec_recovered": bool(r["fec_recovered"]),
+                    "rssi_db": r["rssi_db"],
+                    "snr_db": r["snr_db"],
+                    "cfo_hz": r["cfo_hz"],
+                    "hex": r["hex"],
+                    "ascii": r["ascii"],
+                }
+                for r in rows
+            ]
+
+    def clear_chat(self) -> None:
+        with self._lock:
+            self._conn.execute("DELETE FROM chat_messages")
+            self._conn.execute("DELETE FROM chat_packets")
+            self._conn.commit()
+            self._seen_chat_msgs.clear()
+            self._seen_chat_pkts.clear()
+            self._d1_enqueue("DELETE FROM chat_messages", (), urgent=True)
+            self._d1_enqueue("DELETE FROM chat_packets", (), urgent=True)
+
+    def storage_status(self) -> Dict[str, Any]:
+        tables = ("targets", "track_points", "watch_rules", "alert_events", "chat_messages", "chat_packets")
+        counts: Dict[str, int] = {}
+        with self._lock:
+            for tbl in tables:
+                row = self._conn.execute(f"SELECT COUNT(*) AS c FROM {tbl}").fetchone()
+                counts[tbl] = int(row["c"]) if row else 0
+        out: Dict[str, Any] = {
+            "sqlite_path": str(self.db_path),
+            "counts": counts,
+            "d1_enabled": False,
+        }
+        if self._d1 is not None:
+            out.update(self._d1.status())
+            if self._d1_hydrate_error:
+                out["hydrate_error"] = self._d1_hydrate_error
+        return out

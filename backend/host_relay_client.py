@@ -43,6 +43,7 @@ class HostRelayClient:
         radio: Any,
         gps: Any,
         flipper_chat: Any = None,
+        satellite: Any = None,
         host_name: Optional[str] = None,
     ) -> None:
         self.host_name = host_name or socket.gethostname()
@@ -54,6 +55,7 @@ class HostRelayClient:
         self.radio = radio
         self.gps = gps
         self.flipper_chat = flipper_chat
+        self.satellite = satellite
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event = asyncio.Event()
 
@@ -80,7 +82,7 @@ class HostRelayClient:
                     self.ws_url,
                     ping_interval=15,
                     ping_timeout=15,
-                    max_size=4 * 1024 * 1024,
+                    max_size=16 * 1024 * 1024,
                 ) as ws:
                     print(f"[HostRelay] Connected to relay hub as '{self.host_name}'")
                     await self._bridge_session(ws)
@@ -141,6 +143,9 @@ class HostRelayClient:
         async def on_chat(snap: Dict[str, Any]) -> None:
             enqueue_priority(json.dumps({"type": "chat", "data": snap}))
 
+        async def on_satellite(snap: Dict[str, Any]) -> None:
+            enqueue_priority(json.dumps({"type": "satellite", "data": snap}))
+
         async def on_bin(pcm_bytes: bytes) -> None:
             enqueue_stream(b"\x01" + pcm_bytes)
 
@@ -156,6 +161,9 @@ class HostRelayClient:
         if self.flipper_chat is not None:
             self.flipper_chat.subscribe(on_chat)
             self.flipper_chat.subscribe_waterfall(on_wf)
+        if self.satellite is not None:
+            self.satellite.subscribe(on_satellite)
+            self.satellite.subscribe_waterfall(on_wf)
 
         # Send initial hello + snapshots
         enqueue_priority(json.dumps({"type": "hello", "data": {"host_name": self.host_name}}))
@@ -165,6 +173,8 @@ class HostRelayClient:
         enqueue_priority(json.dumps({"type": "gps", "data": self.gps.snapshot()}))
         if self.flipper_chat is not None:
             enqueue_priority(json.dumps({"type": "chat", "data": self.flipper_chat.snapshot()}))
+        if self.satellite is not None:
+            enqueue_priority(json.dumps({"type": "satellite", "data": self.satellite.snapshot()}))
 
         async def sender() -> None:
             while True:
@@ -258,3 +268,6 @@ class HostRelayClient:
             if self.flipper_chat is not None:
                 self.flipper_chat.unsubscribe(on_chat)
                 self.flipper_chat.unsubscribe_waterfall(on_wf)
+            if self.satellite is not None:
+                self.satellite.unsubscribe(on_satellite)
+                self.satellite.unsubscribe_waterfall(on_wf)

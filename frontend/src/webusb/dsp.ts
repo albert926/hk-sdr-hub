@@ -2236,7 +2236,11 @@ export class WebFlipperChatDecoder {
   }
 
   private splitSenderAndText(line: string): { sender: string; text: string } {
-    const cleaned = line.replace(/[\r\n\0]+$/g, '').trim();
+    const cleaned = line
+      .replace(/\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]/g, '')
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '')
+      .replace(/[\r\n\0]+$/g, '')
+      .trim();
     const colon = cleaned.indexOf(':');
     if (colon > 0 && colon <= 28) {
       const prefix = cleaned.slice(0, colon).trim();
@@ -2253,7 +2257,7 @@ export class WebFlipperChatDecoder {
     let ok = 0;
     for (let i = 0; i < raw.length; i++) {
       const b = raw[i];
-      if (b === 9 || b === 10 || b === 13 || (b >= 32 && b <= 126)) ok++;
+      if (b === 9 || b === 10 || b === 13 || b === 27 || (b >= 32 && b <= 126)) ok++;
     }
     return ok / raw.length >= 0.85;
   }

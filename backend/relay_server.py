@@ -9,6 +9,7 @@ Runs on server0 with ZERO RTL-SDR hardware attached.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import time
 import uuid
@@ -16,11 +17,12 @@ from typing import Any, Dict, Optional, Set, Tuple
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from backend.config import FRONTEND_DIST, get_antenna_coach, get_fm_networks_sorted, load_presets
+from backend.config import DATA_DIR, FRONTEND_DIST, get_antenna_coach, get_fm_networks_sorted, load_presets
 from backend.enrichment import enrich_aircraft, enrich_vessel, lookup_ip_location
+from backend.satellite_passes import TleManager
 from backend.tracker_service import TrackerService
 
 
@@ -125,6 +127,29 @@ class RelayHub:
             "messages": [],
             "packets": [],
         }
+        self.latest_satellite: Dict[str, Any] = {
+            "running": False,
+            "satellite_id": "meteor-m2-4",
+            "satellite_name": "METEOR-M2 4",
+            "protocol": "lrpt",
+            "frequency_hz": 137900000,
+            "bandwidth_hz": 120000,
+            "enhancement": "msa",
+            "auto_doppler": True,
+            "doppler_hz": 0.0,
+            "signal_db": -80.0,
+            "snr_db": 0.0,
+            "sync_score": 0.0,
+            "sync_locked": False,
+            "lines_decoded": 0,
+            "status_note": "Connect a Hoster device with an RTL-SDR V4L to receive satellite imagery.",
+            "satdump_available": False,
+            "started_at": 0.0,
+            "live_preview_b64": None,
+            "live_preview_w": 0,
+            "live_preview_h": 0,
+            "photos": [],
+        }
 
         self.status_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.adsb_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
@@ -132,6 +157,7 @@ class RelayHub:
         self.waterfall_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.gps_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.chat_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
+        self.satellite_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.audio_queues: Set[asyncio.Queue[Tuple[str, Any]]] = set()
         self.tracker_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
 
@@ -165,6 +191,8 @@ class RelayHub:
                 coach_freq = 1575420000
             elif mode == "chat":
                 coach_freq = snap.get("chat_freq_hz") or 433920000
+            elif mode == "satellite":
+                coach_freq = snap.get("satellite_freq_hz") or 137900000
             snap["antenna_coach"] = get_antenna_coach(mode, coach_freq)
         return snap
 
@@ -198,6 +226,7 @@ class RelayHub:
                             "waterfall": len(self.waterfall_queues),
                             "gps": len(self.gps_queues),
                             "chat": len(self.chat_queues),
+                            "satellite": len(self.satellite_queues),
                             "audio": len(self.audio_queues),
                         },
                     }
@@ -254,6 +283,12 @@ class RelayHub:
 
 hub = RelayHub()
 tracker = TrackerService()
+tle_manager = TleManager()
+RELAY_SAT_CACHE_DIR = DATA_DIR / "satellites"
+RELAY_SAT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+# Hydrate Flipper chat history from SQLite / Cloudflare D1 on startup
+hub.latest_chat["messages"] = tracker.list_chat_messages(limit=200)
+hub.latest_chat["packets"] = tracker.list_chat_packets(limit=200)
 app = FastAPI(title="HK SDR Hub — Relay Server", version="2.1.0")
 
 app.add_middleware(
@@ -312,6 +347,11 @@ async def get_gps_snapshot() -> Dict[str, Any]:
 @app.get("/api/chat/snapshot")
 async def get_chat_snapshot() -> Dict[str, Any]:
     return hub.latest_chat
+
+
+@app.get("/api/storage/status")
+async def get_storage_status() -> Dict[str, Any]:
+    return tracker.storage_status()
 
 
 @app.get("/api/enrich/aircraft/{icao_hex}")
@@ -585,7 +625,94 @@ async def relay_chat_config(request: Request) -> JSONResponse:
 
 @app.post("/api/chat/clear")
 async def relay_chat_clear(request: Request) -> JSONResponse:
+    tracker.clear_chat()
+    hub.latest_chat = {**hub.latest_chat, "messages": [], "packets": []}
+    hub._enqueue(hub.chat_queues, hub.latest_chat)
+    if hub.host_ws is None:
+        return JSONResponse(content={"chat": hub.latest_chat}, status_code=200)
     return await _relay_post("/api/chat/clear", request)
+
+
+@app.get("/api/satellite/snapshot")
+async def relay_satellite_snapshot() -> Dict[str, Any]:
+    return hub.latest_satellite
+
+
+@app.get("/api/satellite/passes")
+async def relay_satellite_passes(refresh: bool = False) -> Dict[str, Any]:
+    await tle_manager.refresh_if_stale(force=refresh)
+    snap = hub.status_snapshot()
+    lat = float(snap.get("user_lat", hub.user_lat))
+    lon = float(snap.get("user_lon", hub.user_lon))
+    return tle_manager.build_passes_payload(lat, lon)
+
+
+@app.post("/api/mode/satellite")
+async def relay_mode_satellite(request: Request) -> JSONResponse:
+    return await _relay_post("/api/mode/satellite", request, timeout=25.0)
+
+
+@app.post("/api/satellite/enhancement")
+async def relay_satellite_enhancement(request: Request) -> JSONResponse:
+    return await _relay_post("/api/satellite/enhancement", request, timeout=20.0)
+
+
+@app.post("/api/satellite/save")
+async def relay_satellite_save(request: Request) -> JSONResponse:
+    return await _relay_post("/api/satellite/save", request, timeout=20.0)
+
+
+@app.post("/api/satellite/demo")
+async def relay_satellite_demo(request: Request) -> JSONResponse:
+    return await _relay_post("/api/satellite/demo", request, timeout=30.0)
+
+
+@app.post("/api/satellite/decode-wav")
+async def relay_satellite_decode_wav(request: Request) -> JSONResponse:
+    return await _relay_post("/api/satellite/decode-wav", request, timeout=45.0)
+
+
+@app.get("/api/satellite/photos/{photo_id}.png")
+async def relay_satellite_photo_png(photo_id: str) -> Response:
+    safe_id = "".join(c for c in photo_id if c.isalnum() or c in ("-", "_"))
+    if not safe_id:
+        raise HTTPException(status_code=400, detail="Invalid photo ID.")
+    cache_path = RELAY_SAT_CACHE_DIR / f"{safe_id}.png"
+    if cache_path.exists():
+        return Response(
+            content=cache_path.read_bytes(),
+            media_type="image/png",
+            headers={"Cache-Control": "public, max-age=86400"},
+        )
+    status_code, resp_body = await hub.send_command("GET", f"/api/satellite/photos/{safe_id}/b64", timeout=20.0)
+    if status_code >= 400 or not isinstance(resp_body, dict) or not resp_body.get("b64"):
+        raise HTTPException(status_code=404, detail="Satellite photo not found on Hoster.")
+    png_bytes = base64.b64decode(resp_body["b64"])
+    try:
+        cache_path.write_bytes(png_bytes)
+    except Exception:
+        pass
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.delete("/api/satellite/photos/{photo_id}")
+async def relay_delete_satellite_photo(photo_id: str) -> JSONResponse:
+    safe_id = "".join(c for c in photo_id if c.isalnum() or c in ("-", "_"))
+    cache_path = RELAY_SAT_CACHE_DIR / f"{safe_id}.png"
+    if cache_path.exists():
+        try:
+            cache_path.unlink()
+        except Exception:
+            pass
+    status_code, resp_body = await hub.send_command("DELETE", f"/api/satellite/photos/{safe_id}", timeout=15.0)
+    if status_code >= 400:
+        detail = resp_body.get("detail") if isinstance(resp_body, dict) else str(resp_body)
+        raise HTTPException(status_code=status_code, detail=detail or f"Hoster error {status_code}")
+    return JSONResponse(content=resp_body, status_code=status_code)
 
 
 @app.post("/api/hardware/settings")
@@ -670,8 +797,17 @@ async def ws_host(websocket: WebSocket) -> None:
                 hub.latest_gps = data
                 hub._enqueue(hub.gps_queues, data)
             elif msg_type == "chat" and isinstance(data, dict):
-                hub.latest_chat = data
-                hub._enqueue(hub.chat_queues, data)
+                changed = tracker.ingest_chat_snapshot(data, host_name=hub.host_name or "")
+                merged = dict(data)
+                if changed or not merged.get("messages"):
+                    merged["messages"] = tracker.list_chat_messages(limit=200)
+                if changed or not merged.get("packets"):
+                    merged["packets"] = tracker.list_chat_packets(limit=200)
+                hub.latest_chat = merged
+                hub._enqueue(hub.chat_queues, merged)
+            elif msg_type == "satellite" and isinstance(data, dict):
+                hub.latest_satellite = data
+                hub._enqueue(hub.satellite_queues, data)
             elif msg_type == "audio_meta" and isinstance(data, dict):
                 hub._enqueue(hub.audio_queues, ("text", json.dumps(data)))
             elif msg_type == "cmd_res":
@@ -687,10 +823,12 @@ async def ws_host(websocket: WebSocket) -> None:
             hub.latest_ais = {**hub.latest_ais, "running": False}
             hub.latest_gps = {**hub.latest_gps, "running": False}
             hub.latest_chat = {**hub.latest_chat, "running": False}
+            hub.latest_satellite = {**hub.latest_satellite, "running": False}
             hub._enqueue(hub.adsb_queues, hub.latest_adsb)
             hub._enqueue(hub.ais_queues, hub.latest_ais)
             hub._enqueue(hub.gps_queues, hub.latest_gps)
             hub._enqueue(hub.chat_queues, hub.latest_chat)
+            hub._enqueue(hub.satellite_queues, hub.latest_satellite)
             hub.fail_all_pending("Hoster disconnected.")
             hub.broadcast_status()
 
@@ -801,6 +939,24 @@ async def ws_chat(websocket: WebSocket) -> None:
         pass
     finally:
         hub.chat_queues.discard(q)
+        await hub.send_subscribers()
+
+
+@app.websocket("/ws/satellite")
+async def ws_satellite(websocket: WebSocket) -> None:
+    await websocket.accept()
+    q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=12)
+    hub.satellite_queues.add(q)
+    try:
+        await websocket.send_text(json.dumps(hub.latest_satellite))
+        await hub.send_subscribers()
+        while True:
+            snap = await q.get()
+            await websocket.send_text(json.dumps(snap))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.satellite_queues.discard(q)
         await hub.send_subscribers()
 
 

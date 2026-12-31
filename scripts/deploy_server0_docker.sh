@@ -26,10 +26,15 @@ echo "==> [3/5] Building and starting hk-sdr-relay Docker container on port 8090
 mkdir -p "${REPO}/data"
 docker build -f "${REPO}/Dockerfile.relay" -t hk-sdr-relay:latest "${REPO}"
 docker rm -f hk-sdr-relay 2>/dev/null || true
+ENV_ARGS=()
+if [[ -f "${REPO}/.env" ]]; then
+  ENV_ARGS+=(--env-file "${REPO}/.env")
+fi
 docker run -d \
   --name hk-sdr-relay \
   --restart unless-stopped \
   -p 8090:8090 \
+  "${ENV_ARGS[@]}" \
   -v "${REPO}/data:/app/data" \
   hk-sdr-relay:latest
 

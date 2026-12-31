@@ -1,7 +1,7 @@
-export type AppMode = 'idle' | 'adsb' | 'ais' | 'radio' | 'gps' | 'chat';
+export type AppMode = 'idle' | 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
 
 export interface AntennaCoachProfile {
-  id: 'adsb' | 'marine' | 'airband' | 'fm' | 'hf' | 'gps' | 'subghz';
+  id: 'adsb' | 'marine' | 'airband' | 'fm' | 'hf' | 'gps' | 'subghz' | 'satellite';
   label: string;
   freq_range_mhz: string;
   leg_cm_min: number;
@@ -34,6 +34,7 @@ export interface HardwareStatus {
   active_preset_id: string | null;
   active_preset_name: string | null;
   chat_freq_hz?: number;
+  satellite_freq_hz?: number;
   user_lat: number;
   user_lon: number;
   location_source: string;
@@ -399,4 +400,92 @@ export interface FlipperChatSnapshot {
   stats: FlipperChatStats;
   messages: FlipperChatMessage[];
   packets: FlipperRawPacket[];
+}
+
+export type SatelliteProtocol = 'apt' | 'sstv' | 'lrpt';
+export type AptEnhancement = 'msa' | 'thermal' | 'raw' | 'visible';
+
+export interface SatellitePhotoMeta {
+  id: string;
+  satellite: string;
+  protocol: SatelliteProtocol;
+  frequency_hz: number;
+  enhancement: string;
+  width: number;
+  height: number;
+  lines: number;
+  sync_score: number;
+  timestamp: number;
+  source: string;
+  size_bytes: number;
+  image_url: string;
+}
+
+export interface SatelliteSnapshot {
+  running: boolean;
+  satellite_id: string;
+  satellite_name: string;
+  protocol: SatelliteProtocol;
+  frequency_hz: number;
+  bandwidth_hz: number;
+  enhancement: AptEnhancement;
+  auto_doppler: boolean;
+  doppler_hz: number;
+  signal_db: number;
+  snr_db: number;
+  sync_score: number;
+  sync_locked: boolean;
+  lines_decoded: number;
+  status_note: string;
+  satdump_available: boolean;
+  started_at: number;
+  live_preview_b64: string | null;
+  live_preview_w: number;
+  live_preview_h: number;
+  photos: SatellitePhotoMeta[];
+}
+
+export interface SatellitePassWindow {
+  aos_ts: number;
+  tca_ts: number;
+  los_ts: number;
+  duration_s: number;
+  max_el_deg: number;
+  aos_az_deg: number;
+  max_el_az_deg: number;
+  los_az_deg: number;
+  in_progress: boolean;
+}
+
+export interface SatellitePassItem {
+  id: string;
+  name: string;
+  norad_id: number;
+  frequency_hz: number;
+  protocol: SatelliteProtocol;
+  bandwidth_hz: number;
+  active_status: 'active' | 'event' | 'legacy';
+  description: string;
+  antenna_note: string;
+  above_horizon: boolean;
+  look: {
+    az_deg: number;
+    el_deg: number;
+    range_km: number;
+    range_rate_kms: number;
+    doppler_hz: number;
+    sat_lat: number;
+    sat_lon: number;
+    sat_alt_km: number;
+  };
+  next_passes: SatellitePassWindow[];
+}
+
+export interface SatellitePassesPayload {
+  timestamp: number;
+  obs_lat: number;
+  obs_lon: number;
+  tle_source: string;
+  tle_fetched_at: number;
+  satellites: SatellitePassItem[];
 }

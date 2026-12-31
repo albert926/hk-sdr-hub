@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import os
 from contextlib import asynccontextmanager
@@ -10,7 +11,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -28,6 +29,7 @@ from backend.gps_service import GpsService
 from backend.hardware_manager import HardwareManager
 from backend.host_relay_client import HostRelayClient
 from backend.radio_service import RadioService, set_bias_t_hardware
+from backend.satellite_service import SatelliteService
 from backend.tracker_service import TrackerService
 
 
@@ -76,6 +78,32 @@ class ChatConfigRequest(BaseModel):
     secret: Optional[str] = None
 
 
+class SatelliteStartRequest(BaseModel):
+    satellite_id: str = Field(default="meteor-m2-4")
+    frequency_hz: Optional[int] = Field(default=None, ge=100_000_000, le=1_766_000_000)
+    protocol: Optional[str] = None
+    gain_db: Optional[float] = Field(default=None, ge=0.0, le=49.6)
+    bias_t: Optional[bool] = None
+    enhancement: Optional[str] = None
+    auto_doppler: bool = True
+
+
+class SatelliteEnhancementRequest(BaseModel):
+    enhancement: str = Field(default="msa")
+
+
+class SatelliteDemoRequest(BaseModel):
+    protocol: str = Field(default="apt")
+    enhancement: Optional[str] = None
+
+
+class SatelliteWavDecodeRequest(BaseModel):
+    wav_b64: str
+    protocol: str = Field(default="apt")
+    satellite_name: str = Field(default="Uploaded Pass")
+    enhancement: Optional[str] = None
+
+
 hw = HardwareManager()
 
 
@@ -94,6 +122,7 @@ ais = AisService(on_error=_handle_decoder_error)
 radio = RadioService(on_error=_handle_decoder_error)
 gps = GpsService(on_error=_handle_decoder_error)
 flipper_chat = FlipperChatService(on_error=_handle_decoder_error)
+satellite = SatelliteService(on_error=_handle_decoder_error)
 tracker = TrackerService()
 _tracker_queues: set[asyncio.Queue[Dict[str, Any]]] = set()
 
@@ -123,6 +152,7 @@ hw.register_stop_callback("ais", ais.stop)
 hw.register_stop_callback("radio", radio.stop)
 hw.register_stop_callback("gps", gps.stop)
 hw.register_stop_callback("chat", flipper_chat.stop)
+hw.register_stop_callback("satellite", satellite.stop)
 
 
 async def _status_monitor_loop() -> None:
@@ -146,8 +176,20 @@ async def lifespan(_: FastAPI):
     async def _track_ais(snap: Dict[str, Any]) -> None:
         _publish_tracker_events(tracker.ingest_ais(snap))
 
+    async def _track_chat(snap: Dict[str, Any]) -> None:
+        tracker.ingest_chat_snapshot(snap, host_name=os.environ.get("HK_SDR_HOST_NAME", "").strip() or "local")
+
+    # Hydrate local Flipper chat history from SQLite / D1 if empty
+    if not flipper_chat._decoder.messages:
+        for msg in tracker.list_chat_messages(limit=200):
+            flipper_chat._decoder.messages.append(msg)
+    if not flipper_chat._decoder.packets:
+        for pkt in reversed(tracker.list_chat_packets(limit=200)):
+            flipper_chat._decoder.packets.append(pkt)
+
     adsb.subscribe(_track_adsb)
     ais.subscribe(_track_ais)
+    flipper_chat.subscribe(_track_chat)
     relay_url = os.environ.get("HK_SDR_RELAY_URL", "").strip()
     relay_client: Optional[HostRelayClient] = None
     if relay_url:
@@ -160,6 +202,7 @@ async def lifespan(_: FastAPI):
             radio=radio,
             gps=gps,
             flipper_chat=flipper_chat,
+            satellite=satellite,
             host_name=os.environ.get("HK_SDR_HOST_NAME", "").strip() or None,
         )
         relay_client.start()
@@ -168,6 +211,7 @@ async def lifespan(_: FastAPI):
     finally:
         adsb.unsubscribe(_track_adsb)
         ais.unsubscribe(_track_ais)
+        flipper_chat.unsubscribe(_track_chat)
         if relay_client is not None:
             await relay_client.stop()
         monitor.cancel()
@@ -438,12 +482,121 @@ async def update_chat_config(req: ChatConfigRequest) -> Dict[str, Any]:
 
 @app.post("/api/chat/clear")
 async def clear_chat_history() -> Dict[str, Any]:
+    tracker.clear_chat()
     return {"chat": await flipper_chat.clear()}
 
 
 @app.get("/api/chat/snapshot")
 async def get_chat_snapshot() -> Dict[str, Any]:
     return flipper_chat.snapshot()
+
+
+@app.post("/api/mode/satellite")
+async def start_satellite(req: SatelliteStartRequest | None = None) -> Dict[str, Any]:
+    req = req or SatelliteStartRequest()
+    async with hw.lock():
+        default_gain = float(get_antenna_coach("satellite", req.frequency_hz or 137_900_000)["gain_default_db"])
+        gain = req.gain_db if req.gain_db is not None else (hw.gain_db if hw.mode == "satellite" else default_gain)
+        try:
+            await hw.prepare_mode_transition("satellite", gain_db=gain, bias_t=req.bias_t)
+            hw.mode = "satellite"
+            satellite.set_observer_location(hw.user_lat, hw.user_lon)
+            iq_rate = await satellite.start(
+                satellite_id=req.satellite_id,
+                frequency_hz=req.frequency_hz,
+                protocol=req.protocol,
+                gain_db=hw.gain_db,
+                bias_t=hw.bias_t,
+                enhancement=req.enhancement,
+                auto_doppler=req.auto_doppler,
+            )
+            hw.satellite_freq_hz = satellite.frequency_hz
+            hw.sample_rate_hz = iq_rate
+        except Exception as exc:
+            hw.report_decoder_error(str(exc))
+            hw.mode = "idle"
+            await hw.notify()
+            raise HTTPException(status_code=409, detail=hw.last_error or str(exc))
+    await hw.notify()
+    return {"status": hw.snapshot(), "satellite": satellite.snapshot()}
+
+
+@app.get("/api/satellite/snapshot")
+async def get_satellite_snapshot() -> Dict[str, Any]:
+    return satellite.snapshot()
+
+
+@app.get("/api/satellite/passes")
+async def get_satellite_passes(refresh: bool = False) -> Dict[str, Any]:
+    satellite.set_observer_location(hw.user_lat, hw.user_lon)
+    return await satellite.get_passes(force_refresh=refresh)
+
+
+@app.post("/api/satellite/enhancement")
+async def set_satellite_enhancement(req: SatelliteEnhancementRequest) -> Dict[str, Any]:
+    try:
+        snap = await satellite.set_enhancement(req.enhancement)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    return {"satellite": snap}
+
+
+@app.post("/api/satellite/save")
+async def save_satellite_capture() -> Dict[str, Any]:
+    meta = await satellite.save_current_capture()
+    if meta is None:
+        raise HTTPException(status_code=400, detail="No decoded satellite scanlines available to save yet.")
+    return {"photo": meta, "satellite": satellite.snapshot()}
+
+
+@app.post("/api/satellite/demo")
+async def run_satellite_demo(req: SatelliteDemoRequest | None = None) -> Dict[str, Any]:
+    req = req or SatelliteDemoRequest()
+    return await satellite.run_demo_decode(protocol=req.protocol, enhancement=req.enhancement)
+
+
+@app.post("/api/satellite/decode-wav")
+async def decode_satellite_wav(req: SatelliteWavDecodeRequest) -> Dict[str, Any]:
+    try:
+        wav_bytes = base64.b64decode(req.wav_b64)
+        return await satellite.decode_uploaded_wav(
+            wav_bytes=wav_bytes,
+            protocol=req.protocol,
+            satellite_name=req.satellite_name,
+            enhancement=req.enhancement,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"WAV decode failed: {exc}")
+
+
+@app.get("/api/satellite/photos/{photo_id}.png")
+async def get_satellite_photo_png(photo_id: str) -> Response:
+    data = satellite.get_photo_bytes(photo_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Satellite photo not found.")
+    return Response(content=data, media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/satellite/photos/{photo_id}/b64")
+async def get_satellite_photo_b64(photo_id: str) -> Dict[str, Any]:
+    data = satellite.get_photo_bytes(photo_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail="Satellite photo not found.")
+    return {"photo_id": photo_id, "b64": base64.b64encode(data).decode("ascii")}
+
+
+@app.delete("/api/satellite/photos/{photo_id}")
+async def delete_satellite_photo(photo_id: str) -> Dict[str, Any]:
+    deleted = satellite.delete_photo(photo_id)
+    await satellite._broadcast_snapshot()
+    return {"deleted": deleted, "satellite": satellite.snapshot()}
+
+
+@app.get("/api/storage/status")
+async def get_storage_status() -> Dict[str, Any]:
+    return tracker.storage_status()
 
 
 @app.post("/api/gps/locate")
@@ -534,7 +687,7 @@ async def update_hardware_settings(req: HardwareSettingsRequest) -> Dict[str, An
                 radio.update_live_demod(hw.radio_mode, hw.bandwidth_hz, hw.squelch_db)
 
         current_mode = hw.mode
-        if need_restart and current_mode in ("adsb", "ais", "radio", "gps", "chat"):
+        if need_restart and current_mode in ("adsb", "ais", "radio", "gps", "chat", "satellite"):
             try:
                 await hw.stop_all_decoders()
                 if current_mode == "adsb":
@@ -560,6 +713,17 @@ async def update_hardware_settings(req: HardwareSettingsRequest) -> Dict[str, An
                         gain_db=hw.gain_db,
                         bias_t=hw.bias_t,
                         long_range=flipper_chat.snapshot()["long_range"],
+                    )
+                    hw.sample_rate_hz = iq_rate
+                elif current_mode == "satellite":
+                    iq_rate = await satellite.start(
+                        satellite_id=satellite.satellite_id,
+                        frequency_hz=satellite.frequency_hz,
+                        protocol=satellite.protocol,
+                        gain_db=hw.gain_db,
+                        bias_t=hw.bias_t,
+                        enhancement=satellite.enhancement,
+                        auto_doppler=satellite.auto_doppler,
                     )
                     hw.sample_rate_hz = iq_rate
             except Exception as exc:
@@ -817,6 +981,7 @@ async def ws_waterfall(websocket: WebSocket) -> None:
 
     radio.subscribe_waterfall(on_wf)
     flipper_chat.subscribe_waterfall(on_wf)
+    satellite.subscribe_waterfall(on_wf)
     try:
         while True:
             frame = await queue.get()
@@ -826,6 +991,32 @@ async def ws_waterfall(websocket: WebSocket) -> None:
     finally:
         radio.unsubscribe_waterfall(on_wf)
         flipper_chat.unsubscribe_waterfall(on_wf)
+        satellite.unsubscribe_waterfall(on_wf)
+
+
+@app.websocket("/ws/satellite")
+async def ws_satellite(websocket: WebSocket) -> None:
+    await websocket.accept()
+    queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=12)
+
+    async def on_sat(snap: Dict[str, Any]) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        await queue.put(snap)
+
+    satellite.subscribe(on_sat)
+    try:
+        await websocket.send_text(json.dumps(satellite.snapshot()))
+        while True:
+            snap = await queue.get()
+            await websocket.send_text(json.dumps(snap))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        satellite.unsubscribe(on_sat)
 
 
 @app.websocket("/ws/chat")

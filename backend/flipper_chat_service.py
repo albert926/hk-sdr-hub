@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import math
+import re
 import time
 from collections import deque
 from typing import Any, Callable, Coroutine, Deque, Dict, List, Optional, Set, Tuple
@@ -36,6 +37,14 @@ MAX_HISTORY = 200
 BURST_TIMEOUT_S = 0.14
 WATERFALL_INTERVAL_S = 0.16
 IDLE_TELEMETRY_INTERVAL_S = 2.5
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-Z\\-_]")
+
+
+def _clean_chat_text(text: str) -> str:
+    """Strip Flipper CLI/esubghz_chat ANSI color escapes and control chars."""
+    no_ansi = _ANSI_ESCAPE_RE.sub("", text)
+    return "".join(ch for ch in no_ansi if ch == "\t" or ord(ch) >= 32).strip()
 
 
 def crc16_cc1101(data: bytes) -> int:
@@ -511,7 +520,7 @@ class FlipperChatDecoder:
         self.last_cfo_hz = None
 
     def _split_sender_and_text(self, line: str) -> Tuple[str, str]:
-        cleaned = line.strip("\r\n\x00 ")
+        cleaned = _clean_chat_text(line.strip("\r\n\x00 "))
         if ":" in cleaned:
             prefix, rest = cleaned.split(":", 1)
             if 1 <= len(prefix.strip()) <= 28 and all(32 <= ord(ch) < 127 for ch in prefix):
@@ -568,7 +577,7 @@ class FlipperChatDecoder:
     def _looks_printable_text(self, raw: bytes) -> bool:
         if not raw:
             return False
-        printable = sum(1 for b in raw if b in (9, 10, 13) or 32 <= b <= 126)
+        printable = sum(1 for b in raw if b in (9, 10, 13, 27) or 32 <= b <= 126)
         return (printable / len(raw)) >= 0.85
 
     def _emit_message(

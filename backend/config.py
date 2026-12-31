@@ -183,6 +183,8 @@ def resolve_antenna_band(app_mode: str, freq_hz: int | None = None) -> str:
         return "gps"
     if app_mode == "chat":
         return "subghz"
+    if app_mode == "satellite":
+        return "satellite"
     if freq_hz is not None:
         if freq_hz < 30_000_000:
             return "hf"

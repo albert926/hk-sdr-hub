@@ -9,6 +9,9 @@ import {
   PresetsPayload,
   RecordedTrackDetail,
   RecordedTrackSummary,
+  SatellitePassesPayload,
+  SatellitePhotoMeta,
+  SatelliteSnapshot,
   TrackKind,
   VesselEnrichment,
   WatchRule,
@@ -98,6 +101,53 @@ export const api = {
       method: 'POST',
     }),
   getChatSnapshot: () => requestJson<FlipperChatSnapshot>('/api/chat/snapshot'),
+  startSatellite: (params: {
+    satellite_id?: string;
+    frequency_hz?: number;
+    protocol?: string;
+    gain_db?: number;
+    enhancement?: string;
+    auto_doppler?: boolean;
+  }) =>
+    requestJson<{ status: HardwareStatus; satellite: SatelliteSnapshot }>('/api/mode/satellite', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  getSatelliteSnapshot: () => requestJson<SatelliteSnapshot>('/api/satellite/snapshot'),
+  getSatellitePasses: (refresh = false) =>
+    requestJson<SatellitePassesPayload>(`/api/satellite/passes${refresh ? '?refresh=true' : ''}`),
+  setSatelliteEnhancement: (enhancement: string) =>
+    requestJson<{ satellite: SatelliteSnapshot }>('/api/satellite/enhancement', {
+      method: 'POST',
+      body: JSON.stringify({ enhancement }),
+    }),
+  saveSatelliteCapture: () =>
+    requestJson<{ photo: SatellitePhotoMeta; satellite: SatelliteSnapshot }>('/api/satellite/save', {
+      method: 'POST',
+    }),
+  runSatelliteDemo: (protocol: 'apt' | 'sstv' = 'apt', enhancement?: string) =>
+    requestJson<{ photo: SatellitePhotoMeta; satellite: SatelliteSnapshot }>('/api/satellite/demo', {
+      method: 'POST',
+      body: JSON.stringify({ protocol, enhancement }),
+    }),
+  decodeSatelliteWav: (params: {
+    wav_b64: string;
+    protocol: 'apt' | 'sstv';
+    satellite_name?: string;
+    enhancement?: string;
+  }) =>
+    requestJson<{ photo: SatellitePhotoMeta; satellite: SatelliteSnapshot }>(
+      '/api/satellite/decode-wav',
+      {
+        method: 'POST',
+        body: JSON.stringify(params),
+      }
+    ),
+  deleteSatellitePhoto: (photoId: string) =>
+    requestJson<{ deleted: boolean; satellite: SatelliteSnapshot }>(
+      `/api/satellite/photos/${encodeURIComponent(photoId)}`,
+      { method: 'DELETE' }
+    ),
   locateViaGps: () =>
     requestJson<{ gps: GpsSnapshot; resumed_mode: string; status: HardwareStatus }>('/api/gps/locate', {
       method: 'POST',

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, MessageSquare, Plane, Radio, Satellite, Ship, X } from 'lucide-react';
+import { Bell, MessageSquare, Orbit, Plane, Radio, Satellite, Ship, X } from 'lucide-react';
 import { api, setApiBaseUrl, wsUrl } from './api';
 import { PcmStreamPlayer } from './audioPlayer';
 import { AdsbView } from './components/AdsbView';
@@ -10,6 +10,7 @@ import { GpsView } from './components/GpsView';
 import { HostConsoleView } from './components/HostConsoleView';
 import { RadioView } from './components/RadioView';
 import { RoleStarterModal, UserRole } from './components/RoleStarterModal';
+import { SatelliteView } from './components/SatelliteView';
 import { TopBar } from './components/TopBar';
 import { ThemeId, applyTheme, getSavedTheme } from './theme';
 import { BrowserHostEngine, BrowserHostUiState } from './webusb/browserHostEngine';
@@ -21,6 +22,7 @@ import {
   AlertEvent,
   AntennaCoachProfile,
   AppMode,
+  AptEnhancement,
   AudioMeta,
   FlipperChatSnapshot,
   FlipperEncryptionMode,
@@ -28,6 +30,7 @@ import {
   GpsSnapshot,
   HardwareStatus,
   PresetChannel,
+  SatelliteSnapshot,
   WaterfallFrame,
 } from './types';
 
@@ -97,11 +100,35 @@ const EMPTY_CHAT: FlipperChatSnapshot = {
   packets: [],
 };
 
+const EMPTY_SATELLITE: SatelliteSnapshot = {
+  running: false,
+  satellite_id: 'meteor-m2-4',
+  satellite_name: 'METEOR-M2 4',
+  protocol: 'lrpt',
+  frequency_hz: 137_900_000,
+  bandwidth_hz: 120_000,
+  enhancement: 'msa',
+  auto_doppler: true,
+  doppler_hz: 0,
+  signal_db: -80,
+  snr_db: 0,
+  sync_score: 0,
+  sync_locked: false,
+  lines_decoded: 0,
+  status_note: 'Select a satellite or run a Demo Pass / WAV decode.',
+  satdump_available: false,
+  started_at: 0,
+  live_preview_b64: null,
+  live_preview_w: 0,
+  live_preview_h: 0,
+  photos: [],
+};
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeId>(() => getSavedTheme());
   const [userRole, setUserRole] = useState<UserRole | null>(null);
   const [hostBaseUrl, setHostBaseUrl] = useState<string>('');
-  const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps' | 'chat'>('adsb');
+  const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite'>('adsb');
 
   useEffect(() => {
     applyTheme(theme);
@@ -117,6 +144,7 @@ export const App: React.FC = () => {
   const [aisSnap, setAisSnap] = useState<AisSnapshot>(EMPTY_AIS);
   const [gpsSnap, setGpsSnap] = useState<GpsSnapshot>(EMPTY_GPS);
   const [chatSnap, setChatSnap] = useState<FlipperChatSnapshot>(EMPTY_CHAT);
+  const [satSnap, setSatSnap] = useState<SatelliteSnapshot>(EMPTY_SATELLITE);
   const [waterfallFrame, setWaterfallFrame] = useState<WaterfallFrame | null>(null);
 
   const [scanningFm, setScanningFm] = useState(false);
@@ -225,7 +253,8 @@ export const App: React.FC = () => {
           s.mode === 'radio' ||
           s.mode === 'adsb' ||
           s.mode === 'gps' ||
-          s.mode === 'chat'
+          s.mode === 'chat' ||
+          s.mode === 'satellite'
         ) {
           setViewMode(s.mode);
         }
@@ -319,6 +348,7 @@ export const App: React.FC = () => {
     connectWs('/ws/waterfall', (data) => pushWaterfallFrame(data as WaterfallFrame));
     connectWs('/ws/gps', (data) => setGpsSnap(data as GpsSnapshot));
     connectWs('/ws/chat', (data) => setChatSnap(data as FlipperChatSnapshot));
+    connectWs('/ws/satellite', (data) => setSatSnap(data as SatelliteSnapshot));
     connectWs('/ws/tracker', (data) => {
       const ev = data as AlertEvent;
       if (!ev || !ev.message) return;
@@ -344,7 +374,7 @@ export const App: React.FC = () => {
     } else {
       player.disconnect();
       setAudioMeta(EMPTY_AUDIO_META);
-      if (status?.mode !== 'chat') {
+      if (status?.mode !== 'chat' && status?.mode !== 'satellite') {
         setWaterfallFrame(null);
       }
     }
@@ -367,7 +397,7 @@ export const App: React.FC = () => {
   const isPaused = Boolean(status?.mode === 'idle' && status?.released_for_sdrpp);
 
   const handleSelectMode = useCallback(
-    async (mode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat', forceResume = false) => {
+    async (mode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite', forceResume = false) => {
       setViewMode(mode);
       if (isPaused && !forceResume) {
         return;
@@ -410,6 +440,31 @@ export const App: React.FC = () => {
           setStatus(res.status);
           setChatSnap(res.chat);
           setGainDraft(res.status.gain_db);
+        } else if (mode === 'satellite') {
+          // Switching to Satellites tab loads the current snapshot & pass list without forcing RF tune until user picks a satellite
+          try {
+            const snap = await api.getSatelliteSnapshot();
+            setSatSnap(snap);
+          } catch {
+            // ignore
+          }
+          if (forceResume) {
+            const payload = {
+              satellite_id: satSnap.satellite_id || 'meteor-m2-4',
+              frequency_hz: satSnap.frequency_hz || 137_900_000,
+              protocol: satSnap.protocol || 'lrpt',
+              enhancement: satSnap.enhancement || 'msa',
+              auto_doppler: satSnap.auto_doppler ?? true,
+            };
+            const res = await callControl<{ status: HardwareStatus; satellite: SatelliteSnapshot }>(
+              '/api/mode/satellite',
+              payload,
+              () => api.startSatellite(payload)
+            );
+            setStatus(res.status);
+            setSatSnap(res.satellite);
+            setGainDraft(res.status.gain_db);
+          }
         } else {
           await playerRef.current?.ensureAudioReady();
           const freq = status?.active_freq_hz ?? 94800000;
@@ -461,6 +516,7 @@ export const App: React.FC = () => {
       else if (e.key === '3') void handleSelectMode('radio');
       else if (e.key === '4') void handleSelectMode('gps');
       else if (e.key === '5') void handleSelectMode('chat');
+      else if (e.key === '6') void handleSelectMode('satellite');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -827,6 +883,8 @@ export const App: React.FC = () => {
     effectiveCoach = status?.mode === 'gps' ? status.antenna_coach : antennaProfiles.gps;
   } else if (viewMode === 'chat' && antennaProfiles.subghz) {
     effectiveCoach = status?.mode === 'chat' ? status.antenna_coach : antennaProfiles.subghz;
+  } else if (viewMode === 'satellite' && antennaProfiles.satellite) {
+    effectiveCoach = status?.mode === 'satellite' ? status.antenna_coach : antennaProfiles.satellite;
   } else if (viewMode === 'radio' && status?.antenna_coach) {
     effectiveCoach = status.antenna_coach;
   }
@@ -843,7 +901,7 @@ export const App: React.FC = () => {
   );
 
   const mobileTabs: {
-    id: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat';
+    id: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
     label: string;
     Icon: React.FC<{ className?: string }>;
   }[] = [
@@ -852,6 +910,7 @@ export const App: React.FC = () => {
     { id: 'radio', label: 'Radio', Icon: Radio },
     { id: 'gps', label: 'GPS', Icon: Satellite },
     { id: 'chat', label: 'Chat', Icon: MessageSquare },
+    { id: 'satellite', label: 'Sats', Icon: Orbit },
   ];
 
   return (
@@ -888,7 +947,8 @@ export const App: React.FC = () => {
                 status?.mode === 'ais' ||
                 status?.mode === 'radio' ||
                 status?.mode === 'gps' ||
-                status?.mode === 'chat')
+                status?.mode === 'chat' ||
+                status?.mode === 'satellite')
             ) {
               setViewMode(status.mode);
             }
@@ -1030,6 +1090,41 @@ export const App: React.FC = () => {
                 coachNode={coachNode}
               />
             )}
+            {viewMode === 'satellite' && (
+              <SatelliteView
+                status={status}
+                satellite={satSnap}
+                waterfallFrame={waterfallFrame}
+                onStartSatellite={async (params) => {
+                  const res = await api.startSatellite(params);
+                  setStatus(res.status);
+                  setSatSnap(res.satellite);
+                  setGainDraft(res.status.gain_db);
+                }}
+                onChangeEnhancement={async (enh: AptEnhancement) => {
+                  const res = await api.setSatelliteEnhancement(enh);
+                  setSatSnap(res.satellite);
+                }}
+                onSaveCapture={async () => {
+                  const res = await api.saveSatelliteCapture();
+                  setSatSnap(res.satellite);
+                }}
+                onRunDemo={async (proto, enh) => {
+                  const res = await api.runSatelliteDemo(proto, enh);
+                  setSatSnap(res.satellite);
+                }}
+                onDecodeWav={async (params) => {
+                  const res = await api.decodeSatelliteWav(params);
+                  setSatSnap(res.satellite);
+                }}
+                onDeletePhoto={async (photoId) => {
+                  const res = await api.deleteSatellitePhoto(photoId);
+                  setSatSnap(res.satellite);
+                }}
+                onReleaseDongle={handleReleaseDongle}
+                coachNode={coachNode}
+              />
+            )}
           </div>
         )}
       </main>
@@ -1073,7 +1168,7 @@ export const App: React.FC = () => {
       {userRole !== null && (
         <nav
           aria-label="Mobile receiver navigation"
-          className="md:hidden relative z-30 shrink-0 min-h-[58px] pt-1.5 pb-[max(env(safe-area-inset-bottom),6px)] px-2 hk-glass-bar border-t grid grid-cols-5 gap-1"
+          className="md:hidden relative z-30 shrink-0 min-h-[58px] pt-1.5 pb-[max(env(safe-area-inset-bottom),6px)] px-2 hk-glass-bar border-t grid grid-cols-6 gap-1"
         >
           {mobileTabs.map(({ id, label, Icon }) => {
             const selected = viewMode === id;
