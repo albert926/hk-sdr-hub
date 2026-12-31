@@ -111,6 +111,7 @@ class HardwareManager:
         self.active_preset_name: Optional[str] = "RTHK Radio 2 (Mt Gough)"
         self.chat_freq_hz: int = 433_920_000
         self.satellite_freq_hz: int = 137_900_000
+        self.scanner_freq_hz: int = 127_500_000
 
         self.user_lat: float = HK_CENTER_LAT
         self.user_lon: float = HK_CENTER_LON
@@ -170,6 +171,8 @@ class HardwareManager:
             coach_freq = self.chat_freq_hz
         elif self.mode == "satellite":
             coach_freq = self.satellite_freq_hz
+        elif self.mode == "scanner":
+            coach_freq = self.scanner_freq_hz
 
         return {
             "mode": self.mode,

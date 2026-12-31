@@ -30,6 +30,8 @@ from backend.hardware_manager import HardwareManager
 from backend.host_relay_client import HostRelayClient
 from backend.radio_service import RadioService, set_bias_t_hardware
 from backend.satellite_service import SatelliteService
+from backend.scanner_service import BandScannerService
+from backend.space_weather import SpaceWeatherService
 from backend.tracker_service import TrackerService
 
 
@@ -104,6 +106,15 @@ class SatelliteWavDecodeRequest(BaseModel):
     enhancement: Optional[str] = None
 
 
+class ScannerStartRequest(BaseModel):
+    band_id: Optional[str] = Field(default="hk-airband")
+    start_hz: Optional[int] = Field(default=None, ge=500_000, le=1_766_000_000)
+    end_hz: Optional[int] = Field(default=None, ge=500_000, le=1_766_000_000)
+    threshold_db: Optional[float] = Field(default=None, ge=3.0, le=30.0)
+    gain_db: Optional[float] = Field(default=None, ge=0.0, le=49.6)
+    bias_t: Optional[bool] = None
+
+
 hw = HardwareManager()
 
 
@@ -123,6 +134,8 @@ radio = RadioService(on_error=_handle_decoder_error)
 gps = GpsService(on_error=_handle_decoder_error)
 flipper_chat = FlipperChatService(on_error=_handle_decoder_error)
 satellite = SatelliteService(on_error=_handle_decoder_error)
+scanner = BandScannerService(on_error=_handle_decoder_error)
+space_weather = SpaceWeatherService()
 tracker = TrackerService()
 _tracker_queues: set[asyncio.Queue[Dict[str, Any]]] = set()
 
@@ -153,6 +166,7 @@ hw.register_stop_callback("radio", radio.stop)
 hw.register_stop_callback("gps", gps.stop)
 hw.register_stop_callback("chat", flipper_chat.stop)
 hw.register_stop_callback("satellite", satellite.stop)
+hw.register_stop_callback("scanner", scanner.stop)
 
 
 async def _status_monitor_loop() -> None:
@@ -203,6 +217,7 @@ async def lifespan(_: FastAPI):
             gps=gps,
             flipper_chat=flipper_chat,
             satellite=satellite,
+            scanner=scanner,
             host_name=os.environ.get("HK_SDR_HOST_NAME", "").strip() or None,
         )
         relay_client.start()
@@ -592,6 +607,48 @@ async def delete_satellite_photo(photo_id: str) -> Dict[str, Any]:
     deleted = satellite.delete_photo(photo_id)
     await satellite._broadcast_snapshot()
     return {"deleted": deleted, "satellite": satellite.snapshot()}
+
+
+@app.post("/api/mode/scanner")
+async def start_scanner(req: ScannerStartRequest | None = None) -> Dict[str, Any]:
+    req = req or ScannerStartRequest()
+    async with hw.lock():
+        gain = req.gain_db if req.gain_db is not None else (hw.gain_db if hw.mode == "scanner" else 30.0)
+        try:
+            await hw.prepare_mode_transition("scanner", gain_db=gain, bias_t=req.bias_t)
+            hw.mode = "scanner"
+            iq_rate = await scanner.start(
+                band_id=req.band_id,
+                start_hz=req.start_hz,
+                end_hz=req.end_hz,
+                threshold_db=req.threshold_db,
+                gain_db=hw.gain_db,
+                bias_t=hw.bias_t,
+            )
+            hw.scanner_freq_hz = (scanner.start_hz + scanner.end_hz) // 2
+            hw.sample_rate_hz = iq_rate
+        except Exception as exc:
+            hw.report_decoder_error(str(exc))
+            hw.mode = "idle"
+            await hw.notify()
+            raise HTTPException(status_code=409, detail=hw.last_error or str(exc))
+    await hw.notify()
+    return {"status": hw.snapshot(), "scanner": scanner.snapshot()}
+
+
+@app.get("/api/scanner/snapshot")
+async def get_scanner_snapshot() -> Dict[str, Any]:
+    return scanner.snapshot()
+
+
+@app.post("/api/scanner/clear")
+async def clear_scanner_hits() -> Dict[str, Any]:
+    return {"scanner": await scanner.clear_hits()}
+
+
+@app.get("/api/space-weather")
+async def get_space_weather(refresh: bool = False) -> Dict[str, Any]:
+    return await space_weather.get_snapshot(force_refresh=refresh)
 
 
 @app.get("/api/storage/status")
@@ -1017,6 +1074,31 @@ async def ws_satellite(websocket: WebSocket) -> None:
         pass
     finally:
         satellite.unsubscribe(on_sat)
+
+
+@app.websocket("/ws/scanner")
+async def ws_scanner(websocket: WebSocket) -> None:
+    await websocket.accept()
+    queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=12)
+
+    async def on_scan(snap: Dict[str, Any]) -> None:
+        if queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        await queue.put(snap)
+
+    scanner.subscribe(on_scan)
+    try:
+        await websocket.send_text(json.dumps(scanner.snapshot()))
+        while True:
+            snap = await queue.get()
+            await websocket.send_text(json.dumps(snap))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        scanner.unsubscribe(on_scan)
 
 
 @app.websocket("/ws/chat")

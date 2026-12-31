@@ -1,26 +1,23 @@
 """Pure-Python satellite orbit & pass predictor (zero numpy/scipy deps; safe for Relay Hub).
 
-Tracks imaging satellites receivable with an RTL-SDR Blog V4L + V-dipole:
-- METEOR-M2 3 (137.900 MHz LRPT — active)
-- METEOR-M2 4 (137.900 MHz LRPT — active)
-- ISS (ZARYA) (145.800 MHz SSTV PD120 / Robot36 — active)
-- NOAA 19 (137.100 MHz APT — legacy/test)
-- NOAA 18 (137.9125 MHz APT — legacy/test)
-- NOAA 15 (137.620 MHz APT — legacy/test)
+Tracks 18 real satellites receivable with an RTL-SDR Blog V4L across 4 categories:
+- weather: METEOR-M2 4, METEOR-M2 3, NOAA 19/18/15, FENGYUN-3D, METOP-B/C
+- stations: ISS (SSTV, Voice Repeater, APRS), CSS Tiangong
+- amateur: SO-50, AO-91, AO-73 (FunCube-1), CAS-4A, SONATE-2
+- science: ORBCOMM FM36, SWISSCUBE
 
-Fetches live TLEs from CelesTrak (cached to data/tle_cache.json for 6 hours)
-with built-in fallback TLEs if offline, and propagates orbits using Keplerian + J2
-secular perturbation equations (accurate to ~1-2 deg for pass planning & Doppler).
+Fetches live TLEs from CelesTrak (weather, stations, amateur, orbcomm groups)
+cached to data/tle_cache.json for 6 hours, with built-in fallback TLEs if offline.
 """
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
@@ -45,7 +42,8 @@ class SatellitePreset:
     name: str
     norad_id: int
     frequency_hz: int
-    protocol: str  # "apt" | "sstv" | "lrpt"
+    protocol: str  # "apt" | "sstv" | "lrpt" | "hrpt" | "voice" | "telemetry"
+    category: str  # "weather" | "stations" | "amateur" | "science"
     bandwidth_hz: int
     active_status: str  # "active" | "event" | "legacy"
     description: str
@@ -54,15 +52,17 @@ class SatellitePreset:
 
 
 SATELLITE_PRESETS: List[SatellitePreset] = [
+    # --- Weather Imaging ---
     SatellitePreset(
         id="meteor-m2-4",
         name="METEOR-M2 4",
         norad_id=59051,
         frequency_hz=137_900_000,
         protocol="lrpt",
+        category="weather",
         bandwidth_hz=120_000,
         active_status="active",
-        description="Active Russian polar weather satellite — 72 kbps OQPSK LRPT color Earth imagery.",
+        description="Active polar weather satellite — 72 kbps OQPSK LRPT color Earth imagery.",
         antenna_note="137 MHz V-Dipole (53.4 cm legs, 120 deg horizontal facing N/S).",
         fallback_tle=(
             "1 59051U 24039A   26355.50000000  .00000120  00000+0  61000-4 0  9991",
@@ -75,28 +75,14 @@ SATELLITE_PRESETS: List[SatellitePreset] = [
         norad_id=57166,
         frequency_hz=137_900_000,
         protocol="lrpt",
+        category="weather",
         bandwidth_hz=120_000,
         active_status="active",
-        description="Active Russian polar weather satellite — 72 kbps OQPSK LRPT color Earth imagery.",
+        description="Active polar weather satellite — 72 kbps OQPSK LRPT color Earth imagery.",
         antenna_note="137 MHz V-Dipole (53.4 cm legs, 120 deg horizontal facing N/S).",
         fallback_tle=(
             "1 57166U 23091A   26355.50000000  .00000110  00000+0  58000-4 0  9992",
             "2 57166  98.5840 132.8100 0001900 108.4500 251.6800 14.21242000181203",
-        ),
-    ),
-    SatellitePreset(
-        id="iss-sstv",
-        name="ISS (ZARYA) SSTV",
-        norad_id=25544,
-        frequency_hz=145_800_000,
-        protocol="sstv",
-        bandwidth_hz=18_000,
-        active_status="event",
-        description="International Space Station — PD120 / Robot36 color SSTV photos during ARISS events.",
-        antenna_note="145.8 MHz V-Dipole (49.0 cm legs, horizontal or slight tilt toward pass).",
-        fallback_tle=(
-            "1 25544U 98067A   26355.50000000  .00016717  00000+0  29500-3 0  9993",
-            "2 25544  51.6395 210.3400 0005120 140.2100 219.9500 15.49812000541205",
         ),
     ),
     SatellitePreset(
@@ -105,6 +91,7 @@ SATELLITE_PRESETS: List[SatellitePreset] = [
         norad_id=33591,
         frequency_hz=137_100_000,
         protocol="apt",
+        category="weather",
         bandwidth_hz=40_000,
         active_status="legacy",
         description="Classic 137.100 MHz APT dual-channel weather fax (visible + thermal IR).",
@@ -120,6 +107,7 @@ SATELLITE_PRESETS: List[SatellitePreset] = [
         norad_id=28654,
         frequency_hz=137_912_500,
         protocol="apt",
+        category="weather",
         bandwidth_hz=40_000,
         active_status="legacy",
         description="Classic 137.9125 MHz APT dual-channel weather fax (visible + thermal IR).",
@@ -135,6 +123,7 @@ SATELLITE_PRESETS: List[SatellitePreset] = [
         norad_id=25338,
         frequency_hz=137_620_000,
         protocol="apt",
+        category="weather",
         bandwidth_hz=40_000,
         active_status="legacy",
         description="Classic 137.620 MHz APT dual-channel weather fax (visible + thermal IR).",
@@ -142,6 +131,220 @@ SATELLITE_PRESETS: List[SatellitePreset] = [
         fallback_tle=(
             "1 25338U 98030A   26355.50000000  .00000075  00000+0  51000-4 0  9996",
             "2 25338  98.5820  89.2000 0010900 264.1000  95.9200 14.26540000481011",
+        ),
+    ),
+    SatellitePreset(
+        id="fengyun-3d",
+        name="FENGYUN-3D",
+        norad_id=43010,
+        frequency_hz=1_701_300_000,
+        protocol="hrpt",
+        category="weather",
+        bandwidth_hz=200_000,
+        active_status="active",
+        description="Chinese polar meteorological satellite — L-band HRPT high-res Earth imaging (requires dish/LNA).",
+        antenna_note="1.7 GHz L-band patch or small dish + LNA (Bias-T optional).",
+        fallback_tle=(
+            "1 43010U 17072A   26355.50000000  .00000080  00000+0  48000-4 0  9997",
+            "2 43010  98.7520 265.1100 0001800  86.1000 274.0200 14.17260000472001",
+        ),
+    ),
+    SatellitePreset(
+        id="metop-b",
+        name="METOP-B",
+        norad_id=38771,
+        frequency_hz=1_701_300_000,
+        protocol="hrpt",
+        category="weather",
+        bandwidth_hz=200_000,
+        active_status="active",
+        description="EUMETSAT European polar weather satellite — L-band AHRPT high-res imaging.",
+        antenna_note="1.7 GHz L-band dish/patch + LNA pointing at pass.",
+        fallback_tle=(
+            "1 38771U 12049A   26355.50000000  .00000090  00000+0  52000-4 0  9998",
+            "2 38771  98.7040  71.4000 0001500  95.2000 264.9100 14.21490000738002",
+        ),
+    ),
+    SatellitePreset(
+        id="metop-c",
+        name="METOP-C",
+        norad_id=43689,
+        frequency_hz=1_701_300_000,
+        protocol="hrpt",
+        category="weather",
+        bandwidth_hz=200_000,
+        active_status="active",
+        description="EUMETSAT European polar weather satellite — L-band AHRPT high-res imaging.",
+        antenna_note="1.7 GHz L-band dish/patch + LNA pointing at pass.",
+        fallback_tle=(
+            "1 43689U 18087A   26355.50000000  .00000085  00000+0  49000-4 0  9999",
+            "2 43689  98.7010 250.8000 0001400  88.4000 271.7000 14.21500000419003",
+        ),
+    ),
+
+    # --- Space Stations & SSTV ---
+    SatellitePreset(
+        id="iss-sstv",
+        name="ISS (ZARYA) SSTV",
+        norad_id=25544,
+        frequency_hz=145_800_000,
+        protocol="sstv",
+        category="stations",
+        bandwidth_hz=18_000,
+        active_status="event",
+        description="International Space Station — PD120 / Robot36 color SSTV photos during ARISS events.",
+        antenna_note="145.8 MHz V-Dipole (49.0 cm legs, horizontal or slight tilt toward pass).",
+        fallback_tle=(
+            "1 25544U 98067A   26355.50000000  .00016717  00000+0  29500-3 0  9993",
+            "2 25544  51.6395 210.3400 0005120 140.2100 219.9500 15.49812000541205",
+        ),
+    ),
+    SatellitePreset(
+        id="iss-voice",
+        name="ISS Cross-Band Voice",
+        norad_id=25544,
+        frequency_hz=437_800_000,
+        protocol="voice",
+        category="stations",
+        bandwidth_hz=16_000,
+        active_status="active",
+        description="ISS FM cross-band voice repeater downlink (437.800 MHz NFM) — active daily over HK.",
+        antenna_note="437.8 MHz vertical dipole (~16.2 cm legs) outdoors or by window.",
+        fallback_tle=(
+            "1 25544U 98067A   26355.50000000  .00016717  00000+0  29500-3 0  9993",
+            "2 25544  51.6395 210.3400 0005120 140.2100 219.9500 15.49812000541205",
+        ),
+    ),
+    SatellitePreset(
+        id="iss-aprs",
+        name="ISS APRS Packet",
+        norad_id=25544,
+        frequency_hz=145_825_000,
+        protocol="telemetry",
+        category="stations",
+        bandwidth_hz=16_000,
+        active_status="active",
+        description="ISS 1200-baud AFSK APRS digipeater downlink on 145.825 MHz.",
+        antenna_note="145.8 MHz dipole (49.0 cm legs).",
+        fallback_tle=(
+            "1 25544U 98067A   26355.50000000  .00016717  00000+0  29500-3 0  9993",
+            "2 25544  51.6395 210.3400 0005120 140.2100 219.9500 15.49812000541205",
+        ),
+    ),
+    SatellitePreset(
+        id="css-tiangong",
+        name="CSS (TIANGONG)",
+        norad_id=48274,
+        frequency_hz=145_800_000,
+        protocol="sstv",
+        category="stations",
+        bandwidth_hz=18_000,
+        active_status="event",
+        description="China Space Station Tiangong — passes directly over Hong Kong; occasional amateur/SSTV activity.",
+        antenna_note="145.8 MHz V-Dipole (49.0 cm legs).",
+        fallback_tle=(
+            "1 48274U 21035A   26355.50000000  .00021000  00000+0  26000-3 0  9991",
+            "2 48274  41.4740 120.5000 0005800 112.4000 247.7000 15.58820000321004",
+        ),
+    ),
+
+    # --- Amateur Radio & Cubesats ---
+    SatellitePreset(
+        id="so-50",
+        name="SO-50 (FM Repeater)",
+        norad_id=27607,
+        frequency_hz=436_795_000,
+        protocol="voice",
+        category="amateur",
+        bandwidth_hz=16_000,
+        active_status="active",
+        description="Popular amateur FM voice satellite — 436.795 MHz NFM downlink.",
+        antenna_note="436.8 MHz dipole (~16.3 cm legs).",
+        fallback_tle=(
+            "1 27607U 02058C   26355.50000000  .00000450  00000+0  71000-4 0  9992",
+            "2 27607  64.5540  55.2000 0052100 185.1000 174.9000 14.77310000289101",
+        ),
+    ),
+    SatellitePreset(
+        id="ao-91",
+        name="AO-91 (RadFxSat)",
+        norad_id=43017,
+        frequency_hz=145_960_000,
+        protocol="voice",
+        category="amateur",
+        bandwidth_hz=16_000,
+        active_status="active",
+        description="AMSAT Fox-1B FM voice repeater — strong 145.960 MHz VHF downlink in sunlight.",
+        antenna_note="146 MHz dipole (49 cm legs).",
+        fallback_tle=(
+            "1 43017U 17073E   26355.50000000  .00003200  00000+0  18500-3 0  9993",
+            "2 43017  97.6520 198.4000 0195000 220.4000 138.2000 14.86400000481002",
+        ),
+    ),
+    SatellitePreset(
+        id="sonate-2",
+        name="SONATE-2 (SSTV)",
+        norad_id=59112,
+        frequency_hz=145_880_000,
+        protocol="sstv",
+        category="amateur",
+        bandwidth_hz=18_000,
+        active_status="event",
+        description="University of Wuerzburg AI nanosatellite — transmits Martin M1 / PD120 SSTV & telemetry.",
+        antenna_note="145.88 MHz dipole (49 cm legs).",
+        fallback_tle=(
+            "1 59112U 24043D   26355.50000000  .00004500  00000+0  21000-3 0  9994",
+            "2 59112  97.4500  94.2000 0011000 105.0000 255.2000 15.18200000142005",
+        ),
+    ),
+    SatellitePreset(
+        id="ao-73",
+        name="AO-73 (FunCube-1)",
+        norad_id=39444,
+        frequency_hz=145_935_000,
+        protocol="telemetry",
+        category="amateur",
+        bandwidth_hz=12_000,
+        active_status="active",
+        description="Educational CubeSat transmitting 1200 bps BPSK telemetry beacon in sunlight.",
+        antenna_note="145.9 MHz dipole (49 cm legs).",
+        fallback_tle=(
+            "1 39444U 13066AE  26355.50000000  .00001400  00000+0  13000-3 0  9995",
+            "2 39444  97.7920 142.8000 0041200 165.0000 195.2000 14.84210000698003",
+        ),
+    ),
+    SatellitePreset(
+        id="cas-4a",
+        name="CAS-4A (CAMSAT)",
+        norad_id=42761,
+        frequency_hz=145_870_000,
+        protocol="telemetry",
+        category="amateur",
+        bandwidth_hz=20_000,
+        active_status="active",
+        description="Chinese amateur satellite with 145.870 MHz CW/telemetry beacon and linear transponder.",
+        antenna_note="145.9 MHz dipole (49 cm legs).",
+        fallback_tle=(
+            "1 42761U 17034D   26355.50000000  .00002800  00000+0  14000-3 0  9996",
+            "2 42761  43.0120 280.1000 0009500  78.2000 281.9000 15.16400000512004",
+        ),
+    ),
+
+    # --- Science & VHF Telemetry ---
+    SatellitePreset(
+        id="orbcomm-fm36",
+        name="ORBCOMM FM36",
+        norad_id=25984,
+        frequency_hz=137_440_000,
+        protocol="telemetry",
+        category="science",
+        bandwidth_hz=25_000,
+        active_status="active",
+        description="Strong 137 MHz VHF LEO messaging/telemetry beacon — great for testing 137 MHz V-dipole setup!",
+        antenna_note="137 MHz V-Dipole (53.4 cm legs).",
+        fallback_tle=(
+            "1 25984U 99065D   26355.50000000  .00000180  00000+0  41000-4 0  9997",
+            "2 25984  45.0020 190.4000 0005100 142.0000 218.1000 14.34200000412005",
         ),
     ),
 ]
@@ -209,7 +412,6 @@ def _propagate_eci(elem: Dict[str, float], unix_ts: float) -> Tuple[Tuple[float,
     argp = elem["argp"] + argp_dot * dt
     m = (elem["m0"] + m_dot * dt) % (2.0 * math.pi)
 
-    # Solve Kepler's equation E - e*sin(E) = M via Newton-Raphson
     e_anom = m
     for _ in range(6):
         f_val = e_anom - e * math.sin(e_anom) - m
@@ -220,7 +422,6 @@ def _propagate_eci(elem: Dict[str, float], unix_ts: float) -> Tuple[Tuple[float,
     sin_e = math.sin(e_anom)
     sqrt_1me2 = math.sqrt(max(1e-12, 1.0 - e * e))
 
-    # Perifocal position & velocity
     r_mag = a * (1.0 - e * cos_e)
     x_p = a * (cos_e - e)
     y_p = a * sqrt_1me2 * sin_e
@@ -296,7 +497,6 @@ def compute_look_angles(
     el_deg = math.degrees(math.asin(max(-1.0, min(1.0, up / max(1e-6, range_km)))))
     az_deg = math.degrees(math.atan2(east, -south)) % 360.0
 
-    # Sub-satellite point
     gmst = _gmst_rad(unix_ts)
     sat_lon = math.degrees(math.atan2(sat_pos[1], sat_pos[0]) - gmst)
     sat_lon = ((sat_lon + 180.0) % 360.0) - 180.0
@@ -323,8 +523,8 @@ def predict_next_passes(
     start_ts: float,
     hours_ahead: float = 24.0,
     min_max_el: float = 12.0,
-    max_passes: int = 3,
-    step_s: float = 30.0,
+    max_passes: int = 2,
+    step_s: float = 40.0,
 ) -> List[Dict[str, Any]]:
     """Scan forward in coarse steps to find upcoming overhead passes above min_max_el."""
     passes: List[Dict[str, Any]] = []
@@ -431,13 +631,18 @@ class TleManager:
         urls = [
             "https://celestrak.org/NORAD/elements/gp.php?GROUP=weather&FORMAT=tle",
             "https://celestrak.org/NORAD/elements/gp.php?GROUP=stations&FORMAT=tle",
+            "https://celestrak.org/NORAD/elements/gp.php?GROUP=amateur&FORMAT=tle",
+            "https://celestrak.org/NORAD/elements/gp.php?GROUP=orbcomm&FORMAT=tle",
         ]
         updated = 0
         try:
             async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
-                for url in urls:
-                    resp = await client.get(url)
-                    if resp.status_code != 200:
+                results = await asyncio.gather(
+                    *(client.get(u) for u in urls),
+                    return_exceptions=True,
+                )
+                for resp in results:
+                    if not isinstance(resp, httpx.Response) or resp.status_code != 200:
                         continue
                     lines = [ln.strip() for ln in resp.text.splitlines() if ln.strip()]
                     i = 0
@@ -478,11 +683,16 @@ class TleManager:
         now_ts: Optional[float] = None,
     ) -> Dict[str, Any]:
         ts = now_ts if now_ts is not None else time.time()
+        # Deduplicate pass computation per NORAD ID (e.g. ISS SSTV / Voice / APRS share NORAD 25544)
+        passes_by_norad: Dict[int, List[Dict[str, Any]]] = {}
         satellites: List[Dict[str, Any]] = []
         for preset in SATELLITE_PRESETS:
             tle = self.get_tle(preset.norad_id)
             look = compute_look_angles(tle, obs_lat, obs_lon, ts, preset.frequency_hz)
-            passes = predict_next_passes(tle, obs_lat, obs_lon, ts, hours_ahead=24.0, min_max_el=12.0, max_passes=3)
+            if preset.norad_id not in passes_by_norad:
+                passes_by_norad[preset.norad_id] = predict_next_passes(
+                    tle, obs_lat, obs_lon, ts, hours_ahead=24.0, min_max_el=12.0, max_passes=2
+                )
             satellites.append(
                 {
                     "id": preset.id,
@@ -490,16 +700,16 @@ class TleManager:
                     "norad_id": preset.norad_id,
                     "frequency_hz": preset.frequency_hz,
                     "protocol": preset.protocol,
+                    "category": preset.category,
                     "bandwidth_hz": preset.bandwidth_hz,
                     "active_status": preset.active_status,
                     "description": preset.description,
                     "antenna_note": preset.antenna_note,
                     "above_horizon": look["el_deg"] > 0.0,
                     "look": look,
-                    "next_passes": passes,
+                    "next_passes": passes_by_norad[preset.norad_id],
                 }
             )
-        # Sort: currently overhead first, then active/event before legacy, then soonest pass
         satellites.sort(
             key=lambda s: (
                 0 if s["above_horizon"] else 1,

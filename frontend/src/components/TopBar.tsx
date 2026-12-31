@@ -4,29 +4,32 @@ import {
   Layers,
   Leaf,
   MessageSquare,
+  MoreHorizontal,
   Orbit,
   Palette,
   Pause,
   Plane,
   Play,
   Power,
+  Radar,
   Radio,
   Satellite,
   Server,
   Ship,
   SlidersHorizontal,
   Smartphone,
+  Sun,
   Users,
   Zap,
 } from 'lucide-react';
 import { THEMES, ThemeId } from '../theme';
-import { AppMode, HardwareStatus } from '../types';
+import { AppMode, HardwareStatus, ViewMode } from '../types';
 import { BrowserHostUiState } from '../webusb/browserHostEngine';
 import { UserRole } from './RoleStarterModal';
 
 interface TopBarProps {
   status: HardwareStatus | null;
-  viewMode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
+  viewMode: ViewMode;
   busyMode: AppMode | null;
   userRole: UserRole | null;
   theme: ThemeId;
@@ -35,7 +38,7 @@ interface TopBarProps {
   gainDraft: number;
   onGainDraftChange: (v: number) => void;
   onGainCommit: (v: number) => void;
-  onSelectMode: (mode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite') => void;
+  onSelectMode: (mode: ViewMode) => void;
   onReleaseDongle: () => void;
   onResume: () => void;
   onToggleBiasT: (enable: boolean) => Promise<void>;
@@ -70,9 +73,11 @@ export const TopBar: React.FC<TopBarProps> = ({
   onStopBrowserHost,
 }) => {
   const [controlsOpen, setControlsOpen] = useState(false);
+  const [moreOpen, setMoreOpen] = useState(false);
   const [confirmingBias, setConfirmingBias] = useState(false);
   const [biasSaving, setBiasSaving] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const moreRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -80,12 +85,15 @@ export const TopBar: React.FC<TopBarProps> = ({
         setControlsOpen(false);
         setConfirmingBias(false);
       }
+      if (moreRef.current && !moreRef.current.contains(e.target as Node)) {
+        setMoreOpen(false);
+      }
     };
-    if (controlsOpen) {
+    if (controlsOpen || moreOpen) {
       document.addEventListener('mousedown', onDocClick);
     }
     return () => document.removeEventListener('mousedown', onDocClick);
-  }, [controlsOpen]);
+  }, [controlsOpen, moreOpen]);
 
   const activeMode = status?.mode ?? 'idle';
   const dongleConnected = status?.dongle_connected ?? false;
@@ -123,18 +131,30 @@ export const TopBar: React.FC<TopBarProps> = ({
       : `${Math.round(status.sample_rate_hz / 1000)} kS/s`
     : '2.4 MS/s';
 
-  const modeButtons: {
-    id: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
+  const primaryModes: {
+    id: ViewMode;
     label: string;
     Icon: React.FC<{ className?: string }>;
   }[] = [
     { id: 'adsb', label: 'ADS-B', Icon: Plane },
     { id: 'ais', label: 'Marine AIS', Icon: Ship },
     { id: 'radio', label: 'Radio', Icon: Radio },
-    { id: 'gps', label: 'GPS', Icon: Satellite },
-    { id: 'chat', label: 'Flipper Chat', Icon: MessageSquare },
     { id: 'satellite', label: 'Satellites', Icon: Orbit },
   ];
+
+  const moreModes: {
+    id: ViewMode;
+    label: string;
+    desc: string;
+    Icon: React.FC<{ className?: string }>;
+  }[] = [
+    { id: 'scanner', label: 'Band Scanner', desc: 'Wideband RF sweep & peak hunter', Icon: Radar },
+    { id: 'gps', label: 'GPS L1', desc: '1575.42 MHz PRN constellation', Icon: Satellite },
+    { id: 'chat', label: 'Flipper Chat', desc: 'Sub-GHz GFSK encrypted RX chat', Icon: MessageSquare },
+    { id: 'spaceweather', label: 'Space Weather', desc: 'Live NOAA solar flux & HF bands', Icon: Sun },
+  ];
+
+  const activeMoreItem = moreModes.find((m) => m.id === viewMode) ?? null;
 
   const isRunning = activeMode !== 'idle';
   const canTogglePause = Boolean(
@@ -204,12 +224,12 @@ export const TopBar: React.FC<TopBarProps> = ({
           )}
         </div>
 
-        {/* Center: Clean segmented mode switcher */}
+        {/* Center: Clean segmented mode switcher + three-dots More categories */}
         <nav
           aria-label="Receiver modes"
           className="hidden md:flex items-center gap-1 p-1 rounded-full bg-[var(--hk-surface)] border border-[var(--hk-border)]"
         >
-          {modeButtons.map(({ id, label, Icon }) => {
+          {primaryModes.map(({ id, label, Icon }) => {
             const isSelected = viewMode === id;
             const isHardwareRunning = activeMode === id;
             const isLoading = busyMode === id;
@@ -238,6 +258,85 @@ export const TopBar: React.FC<TopBarProps> = ({
               </button>
             );
           })}
+
+          {/* Three-dots More categories dropdown */}
+          <div className="relative" ref={moreRef}>
+            <button
+              type="button"
+              onClick={() => setMoreOpen((o) => !o)}
+              aria-expanded={moreOpen}
+              aria-label="More receiver categories"
+              title="More categories: Band Scanner, GPS L1, Flipper Chat, Space Weather"
+              className={`h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[12px] font-medium transition-all duration-150 cursor-pointer whitespace-nowrap ${
+                activeMoreItem || moreOpen
+                  ? 'bg-[var(--hk-surface-raised)] text-[var(--hk-text)] border border-[var(--hk-border-strong)] shadow-xs'
+                  : 'text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)] border border-transparent'
+              }`}
+            >
+              {activeMoreItem ? (
+                <>
+                  <activeMoreItem.Icon
+                    className={`w-3.5 h-3.5 stroke-[1.6] ${
+                      activeMode === activeMoreItem.id ? 'text-[var(--hk-live)]' : 'text-[var(--hk-accent)]'
+                    }`}
+                  />
+                  <span>{activeMoreItem.label}</span>
+                  <MoreHorizontal className="w-3.5 h-3.5 text-[var(--hk-text-muted)]" />
+                </>
+              ) : (
+                <MoreHorizontal className="w-4 h-4" />
+              )}
+            </button>
+
+            {moreOpen && (
+              <div className="absolute right-0 mt-2 w-64 rounded-2xl hk-glass-panel border border-[var(--hk-border-strong)] shadow-2xl p-1.5 z-50 hk-modal-in">
+                <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--hk-text-muted)]">
+                  More Tools & Categories
+                </div>
+                {moreModes.map(({ id, label, desc, Icon }) => {
+                  const isSelected = viewMode === id;
+                  const isHardwareRunning = activeMode === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      disabled={busyMode !== null}
+                      onClick={() => {
+                        setMoreOpen(false);
+                        onSelectMode(id);
+                      }}
+                      className={`w-full px-2.5 py-2 rounded-xl flex items-start gap-2.5 text-left cursor-pointer transition-colors ${
+                        isSelected
+                          ? 'bg-[var(--hk-surface-raised)] border border-[var(--hk-border-strong)]'
+                          : 'hover:bg-white/[0.05] border border-transparent'
+                      }`}
+                    >
+                      <div className="w-7 h-7 rounded-lg bg-[var(--hk-surface)] border border-[var(--hk-border)] flex items-center justify-center shrink-0 mt-0.5">
+                        <Icon
+                          className={`w-3.5 h-3.5 ${
+                            isHardwareRunning
+                              ? 'text-[var(--hk-live)]'
+                              : isSelected
+                                ? 'text-[var(--hk-accent)]'
+                                : 'text-[var(--hk-text-secondary)]'
+                          }`}
+                        />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="text-[12.5px] font-semibold text-[var(--hk-text)] flex items-center gap-1.5">
+                          <span>{label}</span>
+                          {isHardwareRunning && (
+                            <span className="w-1.5 h-1.5 rounded-full bg-[var(--hk-live)]" />
+                          )}
+                        </div>
+                        <div className="text-[11px] text-[var(--hk-text-muted)] leading-snug">{desc}</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+          </div>
         </nav>
 
         {/* Right: Compact status pill + Unified Controls & Theme popover */}

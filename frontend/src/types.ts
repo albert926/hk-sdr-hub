@@ -1,4 +1,23 @@
-export type AppMode = 'idle' | 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
+export type AppMode =
+  | 'idle'
+  | 'adsb'
+  | 'ais'
+  | 'radio'
+  | 'gps'
+  | 'chat'
+  | 'satellite'
+  | 'scanner'
+  | 'spaceweather';
+
+export type ViewMode =
+  | 'adsb'
+  | 'ais'
+  | 'radio'
+  | 'satellite'
+  | 'scanner'
+  | 'gps'
+  | 'chat'
+  | 'spaceweather';
 
 export interface AntennaCoachProfile {
   id: 'adsb' | 'marine' | 'airband' | 'fm' | 'hf' | 'gps' | 'subghz' | 'satellite';
@@ -402,7 +421,8 @@ export interface FlipperChatSnapshot {
   packets: FlipperRawPacket[];
 }
 
-export type SatelliteProtocol = 'apt' | 'sstv' | 'lrpt';
+export type SatelliteProtocol = 'apt' | 'sstv' | 'lrpt' | 'hrpt' | 'voice' | 'telemetry';
+export type SatelliteCategory = 'weather' | 'stations' | 'amateur' | 'science';
 export type AptEnhancement = 'msa' | 'thermal' | 'raw' | 'visible';
 
 export interface SatellitePhotoMeta {
@@ -463,6 +483,7 @@ export interface SatellitePassItem {
   norad_id: number;
   frequency_hz: number;
   protocol: SatelliteProtocol;
+  category: SatelliteCategory;
   bandwidth_hz: number;
   active_status: 'active' | 'event' | 'legacy';
   description: string;
@@ -488,4 +509,60 @@ export interface SatellitePassesPayload {
   tle_source: string;
   tle_fetched_at: number;
   satellites: SatellitePassItem[];
+}
+
+export interface ScannerBandPreset {
+  id: string;
+  name: string;
+  start_hz: number;
+  end_hz: number;
+  demod_mode: string;
+  bandwidth_hz: number;
+  description: string;
+}
+
+export interface ScannerHit {
+  frequency_hz: number;
+  peak_db: number;
+  snr_db: number;
+  hits: number;
+  last_seen: number;
+  demod_mode: string;
+  bandwidth_hz: number;
+}
+
+export interface ScannerSnapshot {
+  running: boolean;
+  band_id: string;
+  band_name: string;
+  start_hz: number;
+  end_hz: number;
+  demod_mode: string;
+  bandwidth_hz: number;
+  threshold_db: number;
+  sweep_count: number;
+  progress: number;
+  noise_floor_db: number;
+  spectrum: number[];
+  hits: ScannerHit[];
+  bands: ScannerBandPreset[];
+}
+
+export interface SpaceWeatherBand {
+  band: string;
+  rating: 'Good' | 'Fair' | 'Poor';
+  score: number;
+  note: string;
+}
+
+export interface SpaceWeatherSnapshot {
+  timestamp: number;
+  source: string;
+  kp_index: number;
+  kp_time: string;
+  geomag_label: string;
+  solar_flux_sfi: number;
+  solar_wind_kms: number | null;
+  noaa_scales: { R: number; S: number; G: number };
+  bands: SpaceWeatherBand[];
 }

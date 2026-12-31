@@ -1,16 +1,30 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Bell, MessageSquare, Orbit, Plane, Radio, Satellite, Ship, X } from 'lucide-react';
+import {
+  Bell,
+  MessageSquare,
+  MoreHorizontal,
+  Orbit,
+  Plane,
+  Radar,
+  Radio,
+  Satellite,
+  Ship,
+  Sun,
+  X,
+} from 'lucide-react';
 import { api, setApiBaseUrl, wsUrl } from './api';
 import { PcmStreamPlayer } from './audioPlayer';
 import { AdsbView } from './components/AdsbView';
 import { AisView } from './components/AisView';
 import { AntennaCoach } from './components/AntennaCoach';
+import { BandScannerView } from './components/BandScannerView';
 import { FlipperChatView } from './components/FlipperChatView';
 import { GpsView } from './components/GpsView';
 import { HostConsoleView } from './components/HostConsoleView';
 import { RadioView } from './components/RadioView';
 import { RoleStarterModal, UserRole } from './components/RoleStarterModal';
 import { SatelliteView } from './components/SatelliteView';
+import { SpaceWeatherView } from './components/SpaceWeatherView';
 import { TopBar } from './components/TopBar';
 import { ThemeId, applyTheme, getSavedTheme } from './theme';
 import { BrowserHostEngine, BrowserHostUiState } from './webusb/browserHostEngine';
@@ -31,6 +45,8 @@ import {
   HardwareStatus,
   PresetChannel,
   SatelliteSnapshot,
+  ScannerSnapshot,
+  ViewMode,
   WaterfallFrame,
 } from './types';
 
@@ -124,11 +140,29 @@ const EMPTY_SATELLITE: SatelliteSnapshot = {
   photos: [],
 };
 
+const EMPTY_SCANNER: ScannerSnapshot = {
+  running: false,
+  band_id: 'hk-airband',
+  band_name: 'HK Airband / VHHH ATC',
+  start_hz: 118_000_000,
+  end_hz: 136_975_000,
+  demod_mode: 'AM',
+  bandwidth_hz: 10_000,
+  threshold_db: 10,
+  sweep_count: 0,
+  progress: 0,
+  noise_floor_db: -75,
+  spectrum: [],
+  hits: [],
+  bands: [],
+};
+
 export const App: React.FC = () => {
   const [theme, setTheme] = useState<ThemeId>(() => getSavedTheme());
   const [userRole, setUserRole] = useState<UserRole | null>(null);
   const [hostBaseUrl, setHostBaseUrl] = useState<string>('');
-  const [viewMode, setViewMode] = useState<'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite'>('adsb');
+  const [viewMode, setViewMode] = useState<ViewMode>('adsb');
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
 
   useEffect(() => {
     applyTheme(theme);
@@ -145,6 +179,7 @@ export const App: React.FC = () => {
   const [gpsSnap, setGpsSnap] = useState<GpsSnapshot>(EMPTY_GPS);
   const [chatSnap, setChatSnap] = useState<FlipperChatSnapshot>(EMPTY_CHAT);
   const [satSnap, setSatSnap] = useState<SatelliteSnapshot>(EMPTY_SATELLITE);
+  const [scannerSnap, setScannerSnap] = useState<ScannerSnapshot>(EMPTY_SCANNER);
   const [waterfallFrame, setWaterfallFrame] = useState<WaterfallFrame | null>(null);
 
   const [scanningFm, setScanningFm] = useState(false);
@@ -254,7 +289,8 @@ export const App: React.FC = () => {
           s.mode === 'adsb' ||
           s.mode === 'gps' ||
           s.mode === 'chat' ||
-          s.mode === 'satellite'
+          s.mode === 'satellite' ||
+          s.mode === 'scanner'
         ) {
           setViewMode(s.mode);
         }
@@ -349,6 +385,7 @@ export const App: React.FC = () => {
     connectWs('/ws/gps', (data) => setGpsSnap(data as GpsSnapshot));
     connectWs('/ws/chat', (data) => setChatSnap(data as FlipperChatSnapshot));
     connectWs('/ws/satellite', (data) => setSatSnap(data as SatelliteSnapshot));
+    connectWs('/ws/scanner', (data) => setScannerSnap(data as ScannerSnapshot));
     connectWs('/ws/tracker', (data) => {
       const ev = data as AlertEvent;
       if (!ev || !ev.message) return;
@@ -397,7 +434,7 @@ export const App: React.FC = () => {
   const isPaused = Boolean(status?.mode === 'idle' && status?.released_for_sdrpp);
 
   const handleSelectMode = useCallback(
-    async (mode: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite', forceResume = false) => {
+    async (mode: ViewMode, forceResume = false) => {
       setViewMode(mode);
       if (isPaused && !forceResume) {
         return;
@@ -465,6 +502,15 @@ export const App: React.FC = () => {
             setSatSnap(res.satellite);
             setGainDraft(res.status.gain_db);
           }
+        } else if (mode === 'scanner') {
+          try {
+            const snap = await api.getScannerSnapshot();
+            setScannerSnap(snap);
+          } catch {
+            // ignore
+          }
+        } else if (mode === 'spaceweather') {
+          // Pure NOAA telemetry view — does not interrupt active SDR dongle
         } else {
           await playerRef.current?.ensureAudioReady();
           const freq = status?.active_freq_hz ?? 94800000;
@@ -514,9 +560,11 @@ export const App: React.FC = () => {
       if (e.key === '1') void handleSelectMode('adsb');
       else if (e.key === '2') void handleSelectMode('ais');
       else if (e.key === '3') void handleSelectMode('radio');
-      else if (e.key === '4') void handleSelectMode('gps');
-      else if (e.key === '5') void handleSelectMode('chat');
-      else if (e.key === '6') void handleSelectMode('satellite');
+      else if (e.key === '4') void handleSelectMode('satellite');
+      else if (e.key === '5') void handleSelectMode('scanner');
+      else if (e.key === '6') void handleSelectMode('gps');
+      else if (e.key === '7') void handleSelectMode('chat');
+      else if (e.key === '8') void handleSelectMode('spaceweather');
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
@@ -900,18 +948,30 @@ export const App: React.FC = () => {
     />
   );
 
-  const mobileTabs: {
-    id: 'adsb' | 'ais' | 'radio' | 'gps' | 'chat' | 'satellite';
+  const mobilePrimaryTabs: {
+    id: ViewMode;
     label: string;
     Icon: React.FC<{ className?: string }>;
   }[] = [
     { id: 'adsb', label: 'ADS-B', Icon: Plane },
     { id: 'ais', label: 'AIS', Icon: Ship },
     { id: 'radio', label: 'Radio', Icon: Radio },
-    { id: 'gps', label: 'GPS', Icon: Satellite },
-    { id: 'chat', label: 'Chat', Icon: MessageSquare },
     { id: 'satellite', label: 'Sats', Icon: Orbit },
   ];
+
+  const mobileMoreTabs: {
+    id: ViewMode;
+    label: string;
+    desc: string;
+    Icon: React.FC<{ className?: string }>;
+  }[] = [
+    { id: 'scanner', label: 'Band Scanner', desc: 'Wideband RF peak hunter', Icon: Radar },
+    { id: 'gps', label: 'GPS L1', desc: '1575.42 MHz PRN scan', Icon: Satellite },
+    { id: 'chat', label: 'Flipper Chat', desc: 'Sub-GHz GFSK RX chat', Icon: MessageSquare },
+    { id: 'spaceweather', label: 'Space Weather', desc: 'Solar flux & HF bands', Icon: Sun },
+  ];
+
+  const isMobileMoreActive = mobileMoreTabs.some((t) => t.id === viewMode);
 
   return (
     <div className="h-[100dvh] w-full flex flex-col overflow-hidden bg-[#0f0f10] text-[#ededed]">
@@ -1121,10 +1181,48 @@ export const App: React.FC = () => {
                   const res = await api.deleteSatellitePhoto(photoId);
                   setSatSnap(res.satellite);
                 }}
+                onListenVoiceSat={(sat) => {
+                  const freqHz = Math.round(sat.frequency_hz + (sat.above_horizon ? sat.look.doppler_hz : 0));
+                  void handleTuneRadio({
+                    frequency_hz: freqHz,
+                    mode: 'NFM',
+                    bandwidth_hz: sat.bandwidth_hz || 16000,
+                    preset_id: sat.id,
+                    preset_name: sat.name,
+                  });
+                }}
                 onReleaseDongle={handleReleaseDongle}
                 coachNode={coachNode}
               />
             )}
+            {viewMode === 'scanner' && (
+              <BandScannerView
+                status={status}
+                scanner={scannerSnap}
+                onStartScan={async (params) => {
+                  const res = await api.startScanner(params);
+                  setStatus(res.status);
+                  setScannerSnap(res.scanner);
+                  setGainDraft(res.status.gain_db);
+                }}
+                onClearHits={async () => {
+                  const res = await api.clearScannerHits();
+                  setScannerSnap(res.scanner);
+                }}
+                onStopScan={handleReleaseDongle}
+                onTuneHitInRadio={(hit) => {
+                  void handleTuneRadio({
+                    frequency_hz: hit.frequency_hz,
+                    mode: hit.demod_mode || 'NFM',
+                    bandwidth_hz: hit.bandwidth_hz || 12500,
+                    preset_id: null,
+                    preset_name: `Scanner ${(hit.frequency_hz / 1_000_000).toFixed(4)} MHz`,
+                  });
+                }}
+                coachNode={coachNode}
+              />
+            )}
+            {viewMode === 'spaceweather' && <SpaceWeatherView />}
           </div>
         )}
       </main>
@@ -1164,13 +1262,75 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      {/* Mobile bottom mode switcher */}
+      {/* Mobile More categories bottom sheet */}
+      {mobileMoreOpen && (
+        <div
+          onClick={() => setMobileMoreOpen(false)}
+          className="md:hidden fixed inset-0 z-40 bg-black/60 backdrop-blur-xs flex items-end"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full rounded-t-2xl hk-glass-panel border-t border-[var(--hk-border-strong)] p-3 pb-[max(env(safe-area-inset-bottom),14px)] space-y-1.5"
+          >
+            <div className="px-2 py-1 flex items-center justify-between">
+              <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--hk-text-muted)]">
+                More Categories
+              </span>
+              <button
+                type="button"
+                onClick={() => setMobileMoreOpen(false)}
+                className="w-7 h-7 rounded-lg bg-white/10 text-[var(--hk-text)] flex items-center justify-center"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              {mobileMoreTabs.map(({ id, label, desc, Icon }) => {
+                const selected = viewMode === id;
+                const isHardwareRunning = status?.mode === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setMobileMoreOpen(false);
+                      if (userRole === 'host') setUserRole('both');
+                      void handleSelectMode(id);
+                    }}
+                    className={`p-3 rounded-xl border text-left flex items-start gap-2.5 cursor-pointer ${
+                      selected
+                        ? 'bg-[var(--hk-surface-raised)] border-[var(--hk-border-strong)]'
+                        : 'bg-[var(--hk-surface)]/80 border-[var(--hk-border)]'
+                    }`}
+                  >
+                    <Icon
+                      className={`w-4 h-4 shrink-0 mt-0.5 ${
+                        isHardwareRunning
+                          ? 'text-[var(--hk-live)]'
+                          : selected
+                            ? 'text-[var(--hk-accent)]'
+                            : 'text-[var(--hk-text-secondary)]'
+                      }`}
+                    />
+                    <div className="min-w-0">
+                      <div className="text-[12.5px] font-semibold text-[var(--hk-text)]">{label}</div>
+                      <div className="text-[10.5px] text-[var(--hk-text-muted)] leading-snug">{desc}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile bottom mode switcher (4 primary + three-dots More) */}
       {userRole !== null && (
         <nav
           aria-label="Mobile receiver navigation"
-          className="md:hidden relative z-30 shrink-0 min-h-[58px] pt-1.5 pb-[max(env(safe-area-inset-bottom),6px)] px-2 hk-glass-bar border-t grid grid-cols-6 gap-1"
+          className="md:hidden relative z-30 shrink-0 min-h-[58px] pt-1.5 pb-[max(env(safe-area-inset-bottom),6px)] px-2 hk-glass-bar border-t grid grid-cols-5 gap-1"
         >
-          {mobileTabs.map(({ id, label, Icon }) => {
+          {mobilePrimaryTabs.map(({ id, label, Icon }) => {
             const selected = viewMode === id;
             const isHardwareRunning = status?.mode === id;
             const isLoading = busyMode === id;
@@ -1180,6 +1340,7 @@ export const App: React.FC = () => {
                 type="button"
                 disabled={busyMode !== null}
                 onClick={() => {
+                  setMobileMoreOpen(false);
                   if (userRole === 'host') {
                     setUserRole('both');
                   }
@@ -1209,6 +1370,23 @@ export const App: React.FC = () => {
               </button>
             );
           })}
+
+          <button
+            type="button"
+            onClick={() => setMobileMoreOpen((o) => !o)}
+            className={`relative rounded-xl flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium cursor-pointer touch-manipulation transition-colors ${
+              isMobileMoreActive || mobileMoreOpen
+                ? 'bg-[var(--hk-surface-raised)] border border-[var(--hk-border-strong)] text-[var(--hk-text)]'
+                : 'border border-transparent text-[var(--hk-text-secondary)]'
+            }`}
+          >
+            <MoreHorizontal
+              className={`w-4 h-4 stroke-[1.6] ${
+                isMobileMoreActive ? 'text-[var(--hk-accent)]' : 'text-[var(--hk-text-muted)]'
+              }`}
+            />
+            <span>More</span>
+          </button>
         </nav>
       )}
     </div>

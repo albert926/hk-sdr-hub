@@ -21,6 +21,7 @@ import { api, getApiBaseUrl } from '../api';
 import {
   AptEnhancement,
   HardwareStatus,
+  SatelliteCategory,
   SatellitePassesPayload,
   SatellitePassItem,
   SatellitePhotoMeta,
@@ -50,6 +51,7 @@ interface SatelliteViewProps {
     enhancement: AptEnhancement;
   }) => Promise<void>;
   onDeletePhoto: (photoId: string) => Promise<void>;
+  onListenVoiceSat?: (sat: SatellitePassItem) => void;
   onReleaseDongle: () => void;
   coachNode: React.ReactNode;
 }
@@ -189,11 +191,13 @@ export const SatelliteView: React.FC<SatelliteViewProps> = ({
   onRunDemo,
   onDecodeWav,
   onDeletePhoto,
+  onListenVoiceSat,
   onReleaseDongle,
   coachNode,
 }) => {
   const [passes, setPasses] = useState<SatellitePassesPayload | null>(null);
   const [loadingPasses, setLoadingPasses] = useState(false);
+  const [categoryFilter, setCategoryFilter] = useState<'all' | SatelliteCategory>('all');
   const [autoDoppler, setAutoDoppler] = useState(satellite.auto_doppler ?? true);
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -329,11 +333,40 @@ export const SatelliteView: React.FC<SatelliteViewProps> = ({
           </button>
         </div>
 
+        {/* Category filter pills */}
+        <div className="flex items-center gap-1 flex-wrap">
+          {(
+            [
+              { id: 'all', label: `All (${passes?.satellites.length ?? 0})` },
+              { id: 'weather', label: 'Weather' },
+              { id: 'stations', label: 'Stations' },
+              { id: 'amateur', label: 'Amateur' },
+              { id: 'science', label: 'Science' },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setCategoryFilter(tab.id)}
+              className={`h-6 px-2.5 rounded-full text-[11px] font-medium cursor-pointer transition-colors ${
+                categoryFilter === tab.id
+                  ? 'bg-[var(--hk-accent)] text-[#0f0f10] font-semibold'
+                  : 'bg-[var(--hk-surface-raised)] border border-[var(--hk-border)] text-[var(--hk-text-secondary)] hover:text-[var(--hk-text)]'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
         {/* Satellite Cards */}
         <div className="space-y-2">
-          {(passes?.satellites ?? []).map((sat) => {
+          {(passes?.satellites ?? [])
+            .filter((s) => categoryFilter === 'all' || s.category === categoryFilter)
+            .map((sat) => {
             const active = isRunning && satellite.satellite_id === sat.id;
             const nextPass = sat.next_passes[0] ?? null;
+            const isAudioSat = sat.protocol === 'voice' || sat.protocol === 'telemetry';
             return (
               <div
                 key={sat.id}
@@ -394,19 +427,41 @@ export const SatelliteView: React.FC<SatelliteViewProps> = ({
                       </div>
                     )}
                   </div>
-                  <button
-                    type="button"
-                    disabled={busyAction !== null}
-                    onClick={() => void (active ? onReleaseDongle() : handleTuneSat(sat))}
-                    className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer transition-colors disabled:opacity-50 ${
-                      active
-                        ? 'bg-[#e5484d]/20 border border-[#e5484d]/50 text-[#ff8b8e] hover:bg-[#e5484d]/30'
-                        : 'bg-[var(--hk-accent)] text-[#0f0f10] hover:brightness-110'
-                    }`}
-                  >
-                    {active ? <Pause className="w-3.5 h-3.5" /> : <Play className="w-3.5 h-3.5" />}
-                    <span>{busyAction === sat.id ? '...' : active ? 'Stop' : 'Receive'}</span>
-                  </button>
+                  <div className="flex flex-col gap-1 shrink-0">
+                    <button
+                      type="button"
+                      disabled={busyAction !== null}
+                      onClick={() =>
+                        void (active
+                          ? onReleaseDongle()
+                          : isAudioSat && onListenVoiceSat
+                            ? onListenVoiceSat(sat)
+                            : handleTuneSat(sat))
+                      }
+                      className={`h-8 px-2.5 rounded-lg text-[11px] font-semibold flex items-center gap-1 shrink-0 cursor-pointer transition-colors disabled:opacity-50 ${
+                        active
+                          ? 'bg-[#e5484d]/20 border border-[#e5484d]/50 text-[#ff8b8e] hover:bg-[#e5484d]/30'
+                          : 'bg-[var(--hk-accent)] text-[#0f0f10] hover:brightness-110'
+                      }`}
+                    >
+                      {active ? (
+                        <Pause className="w-3.5 h-3.5" />
+                      ) : isAudioSat ? (
+                        <Radio className="w-3.5 h-3.5" />
+                      ) : (
+                        <Play className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {busyAction === sat.id
+                          ? '...'
+                          : active
+                            ? 'Stop'
+                            : isAudioSat
+                              ? 'Listen'
+                              : 'Receive'}
+                      </span>
+                    </button>
+                  </div>
                 </div>
               </div>
             );

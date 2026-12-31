@@ -23,6 +23,7 @@ from fastapi.staticfiles import StaticFiles
 from backend.config import DATA_DIR, FRONTEND_DIST, get_antenna_coach, get_fm_networks_sorted, load_presets
 from backend.enrichment import enrich_aircraft, enrich_vessel, lookup_ip_location
 from backend.satellite_passes import TleManager
+from backend.space_weather import SpaceWeatherService
 from backend.tracker_service import TrackerService
 
 
@@ -150,6 +151,30 @@ class RelayHub:
             "live_preview_h": 0,
             "photos": [],
         }
+        self.latest_scanner: Dict[str, Any] = {
+            "running": False,
+            "band_id": "hk-airband",
+            "band_name": "HK Airband / VHHH ATC",
+            "start_hz": 118000000,
+            "end_hz": 136975000,
+            "demod_mode": "AM",
+            "bandwidth_hz": 10000,
+            "threshold_db": 10.0,
+            "sweep_count": 0,
+            "progress": 0.0,
+            "noise_floor_db": -75.0,
+            "spectrum": [],
+            "hits": [],
+            "bands": [
+                {"id": "hk-airband", "name": "HK Airband / VHHH ATC", "start_hz": 118000000, "end_hz": 136975000, "demod_mode": "AM", "bandwidth_hz": 10000, "description": "Chek Lap Kok Tower, Approach, ATIS, and en-route aircraft voice (AM)."},
+                {"id": "sat-vhf", "name": "Satellites & ISS (137–146 MHz)", "start_hz": 137000000, "end_hz": 146000000, "demod_mode": "NFM", "bandwidth_hz": 40000, "description": "METEOR-M2 LRPT, NOAA APT, ORBCOMM, ISS SSTV & Amateur VHF satellites."},
+                {"id": "marine-vhf", "name": "HK Marine VHF & AIS", "start_hz": 156000000, "end_hz": 162500000, "demod_mode": "NFM", "bandwidth_hz": 12500, "description": "Victoria Harbour VTS, ship-to-ship Ch 16, ferries, and AIS channels."},
+                {"id": "ism-433", "name": "433 MHz ISM / Sensors / Flipper", "start_hz": 432800000, "end_hz": 435000000, "demod_mode": "NFM", "bandwidth_hz": 25000, "description": "Weather stations, keyfobs, LoRa, Flipper Zero, and 70 cm amateur."},
+                {"id": "hk-uhf-walkie", "name": "HK 409 MHz Walkie-Talkie / UHF", "start_hz": 409500000, "end_hz": 410500000, "demod_mode": "NFM", "bandwidth_hz": 12500, "description": "Hong Kong license-free 409.75–409.9875 MHz 20-channel walkie-talkie band."},
+                {"id": "fm-broadcast", "name": "HK & PRD FM Broadcast", "start_hz": 87500000, "end_hz": 108000000, "demod_mode": "WFM", "bandwidth_hz": 200000, "description": "RTHK, Commercial Radio, Metro Radio, and Greater Bay Area FM stations."},
+                {"id": "hf-shortwave", "name": "HF Shortwave (3–28 MHz)", "start_hz": 3000000, "end_hz": 28000000, "demod_mode": "AM", "bandwidth_hz": 10000, "description": "International shortwave, maritime weather, aviation Volmet (V4L upconverter)."},
+            ],
+        }
 
         self.status_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.adsb_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
@@ -158,6 +183,7 @@ class RelayHub:
         self.gps_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.chat_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.satellite_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
+        self.scanner_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
         self.audio_queues: Set[asyncio.Queue[Tuple[str, Any]]] = set()
         self.tracker_queues: Set[asyncio.Queue[Dict[str, Any]]] = set()
 
@@ -284,6 +310,7 @@ class RelayHub:
 hub = RelayHub()
 tracker = TrackerService()
 tle_manager = TleManager()
+space_weather = SpaceWeatherService()
 RELAY_SAT_CACHE_DIR = DATA_DIR / "satellites"
 RELAY_SAT_CACHE_DIR.mkdir(parents=True, exist_ok=True)
 # Hydrate Flipper chat history from SQLite / Cloudflare D1 on startup
@@ -715,6 +742,30 @@ async def relay_delete_satellite_photo(photo_id: str) -> JSONResponse:
     return JSONResponse(content=resp_body, status_code=status_code)
 
 
+@app.get("/api/scanner/snapshot")
+async def relay_scanner_snapshot() -> Dict[str, Any]:
+    return hub.latest_scanner
+
+
+@app.post("/api/mode/scanner")
+async def relay_mode_scanner(request: Request) -> JSONResponse:
+    return await _relay_post("/api/mode/scanner", request, timeout=25.0)
+
+
+@app.post("/api/scanner/clear")
+async def relay_scanner_clear(request: Request) -> JSONResponse:
+    hub.latest_scanner = {**hub.latest_scanner, "hits": []}
+    hub._enqueue(hub.scanner_queues, hub.latest_scanner)
+    if hub.host_ws is None:
+        return JSONResponse(content={"scanner": hub.latest_scanner}, status_code=200)
+    return await _relay_post("/api/scanner/clear", request, timeout=15.0)
+
+
+@app.get("/api/space-weather")
+async def relay_space_weather(refresh: bool = False) -> Dict[str, Any]:
+    return await space_weather.get_snapshot(force_refresh=refresh)
+
+
 @app.post("/api/hardware/settings")
 async def relay_settings(request: Request) -> JSONResponse:
     return await _relay_post("/api/hardware/settings", request)
@@ -808,6 +859,9 @@ async def ws_host(websocket: WebSocket) -> None:
             elif msg_type == "satellite" and isinstance(data, dict):
                 hub.latest_satellite = data
                 hub._enqueue(hub.satellite_queues, data)
+            elif msg_type == "scanner" and isinstance(data, dict):
+                hub.latest_scanner = data
+                hub._enqueue(hub.scanner_queues, data)
             elif msg_type == "audio_meta" and isinstance(data, dict):
                 hub._enqueue(hub.audio_queues, ("text", json.dumps(data)))
             elif msg_type == "cmd_res":
@@ -824,11 +878,13 @@ async def ws_host(websocket: WebSocket) -> None:
             hub.latest_gps = {**hub.latest_gps, "running": False}
             hub.latest_chat = {**hub.latest_chat, "running": False}
             hub.latest_satellite = {**hub.latest_satellite, "running": False}
+            hub.latest_scanner = {**hub.latest_scanner, "running": False}
             hub._enqueue(hub.adsb_queues, hub.latest_adsb)
             hub._enqueue(hub.ais_queues, hub.latest_ais)
             hub._enqueue(hub.gps_queues, hub.latest_gps)
             hub._enqueue(hub.chat_queues, hub.latest_chat)
             hub._enqueue(hub.satellite_queues, hub.latest_satellite)
+            hub._enqueue(hub.scanner_queues, hub.latest_scanner)
             hub.fail_all_pending("Hoster disconnected.")
             hub.broadcast_status()
 
@@ -957,6 +1013,24 @@ async def ws_satellite(websocket: WebSocket) -> None:
         pass
     finally:
         hub.satellite_queues.discard(q)
+        await hub.send_subscribers()
+
+
+@app.websocket("/ws/scanner")
+async def ws_scanner(websocket: WebSocket) -> None:
+    await websocket.accept()
+    q: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=12)
+    hub.scanner_queues.add(q)
+    try:
+        await websocket.send_text(json.dumps(hub.latest_scanner))
+        await hub.send_subscribers()
+        while True:
+            snap = await q.get()
+            await websocket.send_text(json.dumps(snap))
+    except WebSocketDisconnect:
+        pass
+    finally:
+        hub.scanner_queues.discard(q)
         await hub.send_subscribers()
 
 

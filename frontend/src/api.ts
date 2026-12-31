@@ -12,6 +12,8 @@ import {
   SatellitePassesPayload,
   SatellitePhotoMeta,
   SatelliteSnapshot,
+  ScannerSnapshot,
+  SpaceWeatherSnapshot,
   TrackKind,
   VesselEnrichment,
   WatchRule,
@@ -148,6 +150,22 @@ export const api = {
       `/api/satellite/photos/${encodeURIComponent(photoId)}`,
       { method: 'DELETE' }
     ),
+  startScanner: (params: {
+    band_id?: string;
+    start_hz?: number;
+    end_hz?: number;
+    threshold_db?: number;
+    gain_db?: number;
+  }) =>
+    requestJson<{ status: HardwareStatus; scanner: ScannerSnapshot }>('/api/mode/scanner', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  getScannerSnapshot: () => requestJson<ScannerSnapshot>('/api/scanner/snapshot'),
+  clearScannerHits: () =>
+    requestJson<{ scanner: ScannerSnapshot }>('/api/scanner/clear', { method: 'POST' }),
+  getSpaceWeather: (refresh = false) =>
+    requestJson<SpaceWeatherSnapshot>(`/api/space-weather${refresh ? '?refresh=true' : ''}`),
   locateViaGps: () =>
     requestJson<{ gps: GpsSnapshot; resumed_mode: string; status: HardwareStatus }>('/api/gps/locate', {
       method: 'POST',

@@ -44,6 +44,7 @@ class HostRelayClient:
         gps: Any,
         flipper_chat: Any = None,
         satellite: Any = None,
+        scanner: Any = None,
         host_name: Optional[str] = None,
     ) -> None:
         self.host_name = host_name or socket.gethostname()
@@ -56,6 +57,7 @@ class HostRelayClient:
         self.gps = gps
         self.flipper_chat = flipper_chat
         self.satellite = satellite
+        self.scanner = scanner
         self._task: Optional[asyncio.Task[None]] = None
         self._stop_event = asyncio.Event()
 
@@ -146,6 +148,9 @@ class HostRelayClient:
         async def on_satellite(snap: Dict[str, Any]) -> None:
             enqueue_priority(json.dumps({"type": "satellite", "data": snap}))
 
+        async def on_scanner(snap: Dict[str, Any]) -> None:
+            enqueue_priority(json.dumps({"type": "scanner", "data": snap}))
+
         async def on_bin(pcm_bytes: bytes) -> None:
             enqueue_stream(b"\x01" + pcm_bytes)
 
@@ -164,6 +169,8 @@ class HostRelayClient:
         if self.satellite is not None:
             self.satellite.subscribe(on_satellite)
             self.satellite.subscribe_waterfall(on_wf)
+        if self.scanner is not None:
+            self.scanner.subscribe(on_scanner)
 
         # Send initial hello + snapshots
         enqueue_priority(json.dumps({"type": "hello", "data": {"host_name": self.host_name}}))
@@ -175,6 +182,8 @@ class HostRelayClient:
             enqueue_priority(json.dumps({"type": "chat", "data": self.flipper_chat.snapshot()}))
         if self.satellite is not None:
             enqueue_priority(json.dumps({"type": "satellite", "data": self.satellite.snapshot()}))
+        if self.scanner is not None:
+            enqueue_priority(json.dumps({"type": "scanner", "data": self.scanner.snapshot()}))
 
         async def sender() -> None:
             while True:
@@ -271,3 +280,5 @@ class HostRelayClient:
             if self.satellite is not None:
                 self.satellite.unsubscribe(on_satellite)
                 self.satellite.unsubscribe_waterfall(on_wf)
+            if self.scanner is not None:
+                self.scanner.unsubscribe(on_scanner)
