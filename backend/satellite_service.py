@@ -318,12 +318,15 @@ class AptLineDecoder:
 
 SSTV_MODES = {
     95: {"name": "PD120", "width": 640, "height": 496},
+    96: {"name": "PD180", "width": 640, "height": 496},
     8: {"name": "Robot36", "width": 320, "height": 240},
+    44: {"name": "Martin M1", "width": 320, "height": 256},
+    60: {"name": "Scottie S1", "width": 320, "height": 256},
 }
 
 
 class SstvDecoder:
-    """Real-time & offline ISS SSTV decoder supporting PD120 (640x496) and Robot36 (320x240)."""
+    """Real-time & offline ISS/Ham SSTV decoder (PD120, PD180, Robot36, Martin M1, Scottie S1)."""
 
     def __init__(self, sample_rate: int = 12000) -> None:
         self.sample_rate = int(sample_rate)
@@ -387,9 +390,15 @@ class SstvDecoder:
                 return 0
 
         if self.active_vis == 95:
-            rows_added = self._decode_pd120_lines()
+            rows_added = self._decode_pd_lines(seg_s=0.1216)
+        elif self.active_vis == 96:
+            rows_added = self._decode_pd_lines(seg_s=0.18304)
         elif self.active_vis == 8:
             rows_added = self._decode_robot36_lines()
+        elif self.active_vis == 44:
+            rows_added = self._decode_martin_m1_lines()
+        elif self.active_vis == 60:
+            rows_added = self._decode_scottie_s1_lines()
         return rows_added
 
     def _search_vis(self) -> bool:
@@ -471,10 +480,10 @@ class SstvDecoder:
         idx = np.clip(np.round(positions).astype(np.int64), 0, self._freq_buf.size - 1)
         return self._freq_to_luma(self._freq_buf[idx])
 
-    def _decode_pd120_lines(self) -> int:
-        """PD120: 20 ms sync + 2.08 ms porch + 4 * 121.6 ms (Y0, R-Y, B-Y, Y1) -> 2 rows/line."""
+    def _decode_pd_lines(self, seg_s: float = 0.1216) -> int:
+        """PD120 (seg=121.6ms) / PD180 (seg=183.04ms): 20ms sync + 2.08ms porch + 4*seg (Y0,Cr,Cb,Y1) -> 2 rows/line."""
         fs = float(self.sample_rate)
-        line_s = 0.020 + 0.00208 + 4.0 * 0.1216  # 0.50848 s
+        line_s = 0.020 + 0.00208 + 4.0 * seg_s
         line_samples = line_s * fs
         added = 0
 
@@ -482,7 +491,6 @@ class SstvDecoder:
             if self._cursor + line_samples + 4 >= self._freq_buf.size:
                 break
             t0 = self._cursor + (0.020 + 0.00208) * fs
-            seg_s = 0.1216
             y0 = self._sample_segment(t0, seg_s, 640)
             cr = self._sample_segment(t0 + seg_s * fs, seg_s, 640)
             cb = self._sample_segment(t0 + 2.0 * seg_s * fs, seg_s, 640)
@@ -494,7 +502,76 @@ class SstvDecoder:
             self._cursor += line_samples
             added += 2
 
-        # Trim consumed samples
+        consumed = int(self._cursor)
+        if consumed > 0:
+            self._freq_buf = self._freq_buf[consumed:]
+            self._cursor -= consumed
+
+        if self.image is not None and self.current_row >= self.height:
+            self.completed_images.append((self.mode_name, self.image.copy()))
+            self.active_vis = None
+            self.mode_name = "Scanning VIS..."
+        return added
+
+    def _decode_martin_m1_lines(self) -> int:
+        """Martin M1 (320x256): 4.862ms sync + 0.572ms sep + G/B/R (146.432ms each + 0.572ms sep)."""
+        fs = float(self.sample_rate)
+        sync_s = 0.004862
+        sep_s = 0.000572
+        ch_s = 0.146432
+        line_s = sync_s + sep_s + 3.0 * (ch_s + sep_s)
+        line_samples = line_s * fs
+        added = 0
+
+        while self.image is not None and self.current_row < self.height:
+            if self._cursor + line_samples + 4 >= self._freq_buf.size:
+                break
+            t_g = self._cursor + (sync_s + sep_s) * fs
+            t_b = t_g + (ch_s + sep_s) * fs
+            t_r = t_b + (ch_s + sep_s) * fs
+            g = self._sample_segment(t_g, ch_s, 320).astype(np.uint8)
+            b = self._sample_segment(t_b, ch_s, 320).astype(np.uint8)
+            r = self._sample_segment(t_r, ch_s, 320).astype(np.uint8)
+            self.image[self.current_row] = np.stack([r, g, b], axis=-1)
+            self.current_row += 1
+            self._cursor += line_samples
+            added += 1
+
+        consumed = int(self._cursor)
+        if consumed > 0:
+            self._freq_buf = self._freq_buf[consumed:]
+            self._cursor -= consumed
+
+        if self.image is not None and self.current_row >= self.height:
+            self.completed_images.append((self.mode_name, self.image.copy()))
+            self.active_vis = None
+            self.mode_name = "Scanning VIS..."
+        return added
+
+    def _decode_scottie_s1_lines(self) -> int:
+        """Scottie S1 (320x256): 1.5ms sep + G(138.24ms) + 1.5ms sep + B(138.24ms) + 9ms sync + 1.5ms porch + R(138.24ms)."""
+        fs = float(self.sample_rate)
+        sep_s = 0.0015
+        sync_s = 0.009
+        ch_s = 0.13824
+        line_s = sep_s + ch_s + sep_s + ch_s + sync_s + sep_s + ch_s
+        line_samples = line_s * fs
+        added = 0
+
+        while self.image is not None and self.current_row < self.height:
+            if self._cursor + line_samples + 4 >= self._freq_buf.size:
+                break
+            t_g = self._cursor + sep_s * fs
+            t_b = t_g + (ch_s + sep_s) * fs
+            t_r = t_b + (ch_s + sync_s + sep_s) * fs
+            g = self._sample_segment(t_g, ch_s, 320).astype(np.uint8)
+            b = self._sample_segment(t_b, ch_s, 320).astype(np.uint8)
+            r = self._sample_segment(t_r, ch_s, 320).astype(np.uint8)
+            self.image[self.current_row] = np.stack([r, g, b], axis=-1)
+            self.current_row += 1
+            self._cursor += line_samples
+            added += 1
+
         consumed = int(self._cursor)
         if consumed > 0:
             self._freq_buf = self._freq_buf[consumed:]
@@ -923,6 +1000,7 @@ class SatelliteService:
         return meta
 
     def snapshot(self) -> Dict[str, Any]:
+        self._satdump_path = shutil.which("satdump")
         return {
             "running": self._running,
             "satellite_id": self.satellite_id,
@@ -1127,17 +1205,26 @@ class SatelliteService:
 
         tune_hz = int(round(self.frequency_hz + (self.doppler_hz if self.auto_doppler else 0.0)))
 
-        # If LRPT and SatDump is installed on the host, run SatDump live decoder!
-        if self.protocol == "lrpt" and self._satdump_path:
-            iq_rate = 1_024_000
+        # If LRPT or HRPT and SatDump is installed on the host, run SatDump live decoder!
+        self._satdump_path = shutil.which("satdump")
+        if self.protocol in ("lrpt", "hrpt") and self._satdump_path:
+            if self.satellite_id == "fengyun-3d":
+                pipeline = "fengyun3_d_ahrpt"
+                iq_rate = 2_400_000
+            elif self.satellite_id in ("metop-b", "metop-c"):
+                pipeline = "metop_ahrpt"
+                iq_rate = 2_400_000
+            else:
+                pipeline = "meteor_m2-x_lrpt"
+                iq_rate = 1_024_000
             self._satdump_out_dir = SATELLITE_DIR / f"satdump_{int(time.time())}"
             self._satdump_out_dir.mkdir(parents=True, exist_ok=True)
             self._seen_satdump_files.clear()
-            self._status_note = f"SatDump live LRPT receiver active on {tune_hz / 1e6:.4f} MHz — waiting for METEOR-M2 pass..."
+            self._status_note = f"SatDump live ({pipeline}) active on {tune_hz / 1e6:.4f} MHz — waiting for pass..."
             cmd = [
                 self._satdump_path,
                 "live",
-                "meteor_m2-x_lrpt",
+                pipeline,
                 str(self._satdump_out_dir),
                 "--source",
                 "rtlsdr",
@@ -1170,7 +1257,7 @@ class SatelliteService:
             iq_rate = 240_000  # Exact multiple: 240000 / 20 = 12000 Hz
             self._sstv_decoder = SstvDecoder(sample_rate=12000)
             self._apt_decoder = None
-            self._status_note = f"Listening for ISS SSTV (PD120 / Robot36) on {tune_hz / 1e6:.4f} MHz — waiting for VIS header..."
+            self._status_note = f"Listening for SSTV (PD120 / PD180 / Robot36 / Martin M1 / Scottie S1) on {tune_hz / 1e6:.4f} MHz — waiting for VIS header..."
         else:
             iq_rate = 256_000
             self._apt_decoder = None

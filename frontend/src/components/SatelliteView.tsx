@@ -623,9 +623,9 @@ export const SatelliteView: React.FC<SatelliteViewProps> = ({
               </div>
             </div>
             <div className="rounded-xl bg-[var(--hk-surface-raised)]/80 border border-[var(--hk-border)] px-3 py-2">
-              <div className="text-[10px] uppercase tracking-wide text-[var(--hk-text-muted)]">LRPT Engine</div>
-              <div className="text-[13px] font-mono font-semibold text-[var(--hk-text)] mt-0.5">
-                {satellite.satdump_available ? 'SatDump Ready' : 'Native APT/SSTV'}
+              <div className="text-[10px] uppercase tracking-wide text-[var(--hk-text-muted)]">Decoders</div>
+              <div className="text-[12px] font-mono font-semibold text-[var(--hk-text)] mt-0.5">
+                {satellite.satdump_available ? 'SatDump + APT/SSTV' : 'APT + 5× SSTV'}
               </div>
             </div>
           </div>
